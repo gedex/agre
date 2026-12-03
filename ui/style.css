@@ -85,6 +85,18 @@ body { margin: 0; }
 }
 .tool-icon.claude { color: var(--claude); font-size: 1rem; }
 .tool-icon.codex { color: var(--muted); }
+.tags { display: inline-flex; align-items: center; gap: 0.35rem; }
+.run-badge {
+  display: inline-block;
+  padding: 0 0.3rem;
+  border: 1px solid var(--accent);
+  border-radius: 0.25rem;
+  color: var(--accent);
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
 .feed-head h2 { display: flex; align-items: center; gap: 0.5rem; }
 .detail {
   grid-column: 1 / -1;
@@ -99,7 +111,7 @@ body { margin: 0; }
 .feed { display: none; }
 .feed-head { display: flex; align-items: center; gap: var(--gap); padding: var(--gap) calc(var(--gap) * 1.5); border-block-end: 1px solid var(--border); }
 .feed-head h2 { margin: 0; font-size: 1rem; }
-.back { font: inherit; padding: 0.25rem 0.75rem; border: 1px solid var(--border); border-radius: 0.375rem; background: none; color: inherit; cursor: pointer; }
+.back { font: inherit; padding: 0.25rem 0.75rem; border: 1px solid var(--border); border-radius: 0; background: none; color: inherit; cursor: pointer; }
 /* Phone: one pane at a time. */
 .layout.detail-open .sessions { display: none; }
 .layout.detail-open .feed { display: block; }
@@ -242,7 +254,7 @@ body { display: flex; flex-direction: column; }
 button.plain, button.toggle, button.primary, button.secondary, button.danger {
   font: inherit;
   padding: 0.35rem 0.8rem;
-  border-radius: 0.375rem;
+  border-radius: 0;
   border: 1px solid var(--border);
   background: none;
   color: inherit;
@@ -306,6 +318,30 @@ button.toggle[aria-pressed="true"]::before { content: "● "; }
 .choice input[type="text"] { flex: 1; min-inline-size: 0; }
 .ask textarea { inline-size: 100%; resize: vertical; }
 .ask input:focus-visible, .ask textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Prompt composer, for sessions started with `agre run` */
+.compose, .compose-note {
+  margin: 0;
+  padding: var(--gap);
+  border: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--bg);
+}
+.compose-note { color: var(--muted); font-size: 0.9rem; }
+.compose textarea {
+  inline-size: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  font: inherit;
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  padding: 0.35rem 0.5rem;
+}
+.compose textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.compose-actions { display: flex; justify-content: flex-end; gap: 0.5rem; margin-block-start: 0.5rem; }
+.compose textarea { border-radius: 0; }
 
 /* Devices */
 .devices { padding-block-end: var(--gap); }

@@ -42,6 +42,13 @@ pub struct Session {
     /// Claude Code's transcript file, watched for recaps.
     #[serde(default)]
     pub transcript_path: Option<String>,
+    /// Set when the agent was started with `agre run`.
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// True while that `agre run` is connected and this is its current session: agre can type a
+    /// prompt into it or interrupt it. Filled in by agred, never stored.
+    #[serde(default)]
+    pub attached: bool,
 }
 
 impl Session {
@@ -65,6 +72,8 @@ impl Session {
             started_ms: event.ts_ms,
             updated_ms: event.ts_ms,
             transcript_path: None,
+            run_id: None,
+            attached: false,
         })
     }
 
@@ -81,6 +90,9 @@ impl Session {
         }
         if let Some(path) = event.raw.get("transcript_path").and_then(Value::as_str) {
             self.transcript_path = Some(path.to_owned());
+        }
+        if let Some(run) = event.run_id() {
+            self.run_id = Some(run.to_owned());
         }
         let text = |key: &str| event.raw.get(key).and_then(Value::as_str).map(clip);
         match event.event.as_str() {
@@ -112,6 +124,10 @@ impl Session {
                 Some("idle_prompt") => self.state = SessionState::Idle,
                 _ => {}
             },
+            "AgreInterrupted" => {
+                self.state = SessionState::Idle;
+                self.current_tool = None;
+            }
             "Stop" | "StopFailure" => {
                 self.state = SessionState::Idle;
                 self.current_tool = None;

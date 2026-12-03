@@ -6,6 +6,7 @@ mod markdown;
 use std::cmp::Reverse;
 
 mod asks;
+mod compose;
 mod devices;
 
 use agre_core::api::Status;
@@ -110,7 +111,7 @@ fn App() -> impl IntoView {
                 <button
                     class="toggle"
                     aria-pressed=move || if ui.away.get() { "true" } else { "false" }
-                    title="When on, permission requests, questions and finished turns wait here for an answer"
+                    title="When on, permission requests and questions wait here for an answer"
                     on:click=toggle_away
                 >
                     "Away"
@@ -136,7 +137,7 @@ fn App() -> impl IntoView {
                     fallback=|| view! { <p class="empty">"No sessions yet. Start Claude Code or Codex with agre's hooks installed."</p> }
                 >
                     <ul>
-                        <For each=sorted key=|s| (s.key(), s.updated_ms) children=move |s| session_row(ui, s) />
+                        <For each=sorted key=|s| (s.key(), s.updated_ms, s.attached) children=move |s| session_row(ui, s) />
                     </ul>
                 </Show>
             </section>
@@ -150,10 +151,15 @@ fn App() -> impl IntoView {
                     let title = ui.sessions.with(|list| {
                         list.iter().find(|s| s.key() == key).map(|s| (s.project().to_owned(), s.tool))
                     });
+                    let attached_key = key.clone();
+                    let attached = move || ui.sessions.with(|list| list.iter().any(|s| s.key() == attached_key && s.attached));
+                    let compose_key = key.clone();
                     view! {
                         <div class="feed-head">
                             <button class="back" on:click=move |_| ui.selected.set(None)>"Back"</button>
-                            {title.map(|(project, tool)| view! { <h2>{tool_icon(tool)}<span>{project}</span></h2> })}
+                            {title.map(|(project, tool)| view! {
+                                <h2>{tool_icon(tool)}<span>{project}</span>{move || attached().then(compose::run_badge)}</h2>
+                            })}
                         </div>
                         <ol class="items">
                             <For
@@ -168,6 +174,7 @@ fn App() -> impl IntoView {
                                 key=|ask| ask.id.clone()
                                 children=move |ask| asks::panel(ui, ask)
                             />
+                            {compose::composer(ui, compose_key)}
                         </div>
                     }
                 })}
@@ -190,7 +197,7 @@ fn session_row(ui: Ui, session: Session) -> impl IntoView {
             >
                 <span class=format!("dot {}", state_class(session.state)) role="img" title=session.state.label() aria-label=session.state.label()></span>
                 <span class="project">{session.project().to_owned()}</span>
-                {tool_icon(session.tool)}
+                <span class="tags">{tool_icon(session.tool)}{session.attached.then(compose::run_badge)}</span>
                 <span class="detail">{detail(&session)}</span>
             </button>
         </li>

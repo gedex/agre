@@ -32,3 +32,22 @@ pub struct Pairing {
 pub struct AwayRequest {
     pub away: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptRequest {
+    pub text: String,
+}
+
+/// Lines between `agre run` and agred on the Unix socket. `agre run` opens with `Hello`; agred
+/// then sends `Input` or `Interrupt` whenever a device asks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RunMessage {
+    /// Named `runner` on the wire so it can never be mistaken for a hook event.
+    #[serde(rename = "runner")]
+    Hello { run_id: String },
+    /// Text to submit as the next prompt.
+    Input { text: String },
+    /// Stop the current turn (Ctrl-C).
+    Interrupt,
+}

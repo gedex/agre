@@ -35,10 +35,13 @@ pub fn run(tool: Tool) -> ExitCode {
 
 fn handle(tool: Tool) -> anyhow::Result<Option<Value>> {
     // One JSON value, without waiting for EOF in case the agent keeps stdin open.
-    let payload: Value = serde_json::Deserializer::from_reader(std::io::stdin().lock())
+    let mut payload: Value = serde_json::Deserializer::from_reader(std::io::stdin().lock())
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("empty hook payload"))??;
+    if let (Some(run_id), Some(fields)) = (run_id(), payload.as_object_mut()) {
+        fields.insert(agre_core::event::RUN_FIELD.to_owned(), Value::String(run_id));
+    }
     let event = HookEvent::from_payload(tool, payload);
     let line = serde_json::to_value(&event)?;
     append_line(&paths::events_log(), &line)?;
@@ -84,6 +87,13 @@ fn hold(line: &Value) -> Option<Value> {
             }
         }
     }
+}
+
+/// The `agre run` this hook's agent was started by, if any.
+fn run_id() -> Option<String> {
+    let id = std::env::var(crate::run::RUN_ID_ENV).ok()?;
+    let pid: i32 = std::env::var(crate::run::RUN_PID_ENV).ok()?.parse().ok()?;
+    crate::process::belongs_to_run(pid).then_some(id)
 }
 
 /// Best effort: when agred is not running the event is only in the log file.

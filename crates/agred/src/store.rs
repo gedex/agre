@@ -171,6 +171,12 @@ impl Store {
         Ok(conn.execute("DELETE FROM devices WHERE id = ?1", [id])? > 0)
     }
 
+    pub fn session(&self, key: &str) -> anyhow::Result<Option<Session>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let json: Option<String> = conn.query_row("SELECT json FROM sessions WHERE key = ?1", [key], |row| row.get(0)).optional()?;
+        Ok(json.map(|json| serde_json::from_str(&json)).transpose()?)
+    }
+
     /// Most recently active sessions first.
     pub fn sessions(&self, limit: usize) -> anyhow::Result<Vec<Session>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
@@ -359,6 +365,11 @@ fn apply_feed(tx: &Transaction, key: &str, event: &HookEvent) -> anyhow::Result<
             let mut item = FeedItem::new(event.ts_ms, FeedKind::TurnEnd, status, title);
             item.duration_ms = duration;
             item.turn = turn;
+            changed.push(insert(tx, key, item, None)?);
+        }
+        "AgreInterrupted" => {
+            changed.extend(close_open(tx, key, &[FeedKind::Prompt, FeedKind::Tool, FeedKind::Question])?);
+            let item = FeedItem::new(event.ts_ms, FeedKind::TurnEnd, ItemStatus::Cancelled, "Interrupted from agre");
             changed.push(insert(tx, key, item, None)?);
         }
         "SessionEnd" => {

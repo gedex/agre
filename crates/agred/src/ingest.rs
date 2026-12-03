@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use agre_core::api::RunMessage;
 use agre_core::ask::{self, HoldReply};
 use agre_core::event::now_ms;
 use agre_core::{Answer, AskKind, HookEvent, Session};
@@ -35,10 +36,13 @@ pub async fn serve(listener: UnixListener, state: Arc<AppState>) {
     }
 }
 
+/// Refuses only a peer known to be someone else. A hook often writes its line and exits before
+/// this runs, and macOS cannot read a departed peer's credentials; the socket's 0700 folder
+/// already keeps other users out.
 fn same_user(stream: &UnixStream) -> bool {
     // SAFETY: getuid has no preconditions and cannot fail.
     let me = unsafe { libc::getuid() };
-    stream.peer_cred().is_ok_and(|cred| cred.uid() == me)
+    stream.peer_cred().map_or(true, |cred| cred.uid() == me)
 }
 
 async fn handle(stream: UnixStream, state: Arc<AppState>) {
@@ -49,6 +53,12 @@ async fn handle(stream: UnixStream, state: Arc<AppState>) {
             eprintln!("agred: bad event line");
             continue;
         };
+        if value.get("type").and_then(Value::as_str) == Some("runner") {
+            if let Ok(RunMessage::Hello { run_id }) = serde_json::from_value(value) {
+                serve_run(&state, &run_id, &mut lines, &mut write).await;
+            }
+            return;
+        }
         let hold = value.as_object_mut().and_then(|o| o.remove("hold")).and_then(|v| v.as_bool()) == Some(true);
         let event = match serde_json::from_value::<HookEvent>(value) {
             Ok(event) => event,
@@ -62,6 +72,28 @@ async fn handle(stream: UnixStream, state: Arc<AppState>) {
             hold_for_answer(&state, &event, &mut lines, &mut write).await;
             return;
         }
+    }
+}
+
+/// Forwards prompts and interrupts to an `agre run` until it disconnects.
+async fn serve_run(state: &AppState, run_id: &str, lines: &mut Lines<BufReader<OwnedReadHalf>>, write: &mut OwnedWriteHalf) {
+    let (tag, mut commands) = state.runs.connect(run_id);
+    let latest = state.runs.latest(run_id);
+    if let Some(key) = &latest {
+        state.broadcast_session(key);
+    }
+    loop {
+        tokio::select! {
+            command = commands.recv() => match command {
+                Some(command) => if send(write, &command).await.is_err() { break },
+                None => break,
+            },
+            line = lines.next_line() => if !matches!(line, Ok(Some(_))) { break },
+        }
+    }
+    state.runs.disconnect(run_id, tag);
+    if let Some(key) = state.runs.latest(run_id) {
+        state.broadcast_session(&key);
     }
 }
 
@@ -134,7 +166,7 @@ fn follow_up(event: &HookEvent, kind: AskKind, answer: &Answer) -> Option<HookEv
     Some(HookEvent::from_payload(event.tool, raw))
 }
 
-async fn send(write: &mut OwnedWriteHalf, reply: &HoldReply) -> std::io::Result<()> {
+async fn send(write: &mut OwnedWriteHalf, reply: &impl serde::Serialize) -> std::io::Result<()> {
     let mut line = serde_json::to_string(reply).map_err(std::io::Error::other)?;
     line.push('\n');
     write.write_all(line.as_bytes()).await

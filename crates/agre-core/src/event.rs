@@ -35,10 +35,18 @@ impl HookEvent {
         self.raw.get("tool_input")
     }
 
+    /// The `agre run` this event came from, added by `agre hook`.
+    pub fn run_id(&self) -> Option<&str> {
+        self.raw.get(RUN_FIELD).and_then(Value::as_str)
+    }
+
     pub fn stop_hook_active(&self) -> bool {
         self.raw.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false)
     }
 }
+
+/// Payload field `agre hook` adds for sessions started with `agre run`.
+pub const RUN_FIELD: &str = "agre_run";
 
 pub fn now_ms() -> u64 {
     SystemTime::now()

@@ -5,10 +5,10 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use agre_core::api::{AwayRequest, Pairing, Status};
+use agre_core::api::{AwayRequest, Pairing, PromptRequest, RunMessage, Status};
 use agre_core::ask::AnswerRequest;
 use agre_core::event::now_ms;
-use agre_core::ServerMessage;
+use agre_core::{HookEvent, ServerMessage, SessionState};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Path, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
@@ -46,6 +46,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/status", get(status))
         .route("/api/sessions", get(sessions))
         .route("/api/sessions/{key}/feed", get(feed))
+        .route("/api/sessions/{key}/prompt", post(prompt))
+        .route("/api/sessions/{key}/interrupt", post(interrupt))
         .route("/api/away", post(set_away))
         .route("/api/asks", get(list_asks))
         .route("/api/asks/{id}", post(answer))
@@ -160,11 +162,50 @@ async fn revoke(State(state): State<Arc<AppState>>, Extension(client): Extension
 }
 
 async fn sessions(State(state): State<Arc<AppState>>) -> Response {
-    match state.store.sessions(SESSION_LIMIT) {
+    match state.sessions(SESSION_LIMIT) {
         Ok(sessions) => Json(sessions).into_response(),
         Err(error) => server_error(error),
     }
 }
+
+/// Types a prompt into an idle session started with `agre run`.
+async fn prompt(State(state): State<Arc<AppState>>, Path(key): Path<String>, Json(body): Json<PromptRequest>) -> Response {
+    let text = body.text.trim();
+    if text.is_empty() {
+        return (StatusCode::BAD_REQUEST, "the prompt is empty").into_response();
+    }
+    let Some(session) = state.session(&key) else { return StatusCode::NOT_FOUND.into_response() };
+    if !session.attached {
+        return (StatusCode::CONFLICT, NOT_ATTACHED).into_response();
+    }
+    if session.state != SessionState::Idle || state.asks.list().iter().any(|a| a.key == key) {
+        return (StatusCode::CONFLICT, "the agent is busy; wait until its turn ends").into_response();
+    }
+    match state.runs.send(&session, RunMessage::Input { text: text.to_owned() }) {
+        true => StatusCode::NO_CONTENT.into_response(),
+        false => (StatusCode::CONFLICT, NOT_ATTACHED).into_response(),
+    }
+}
+
+/// Stops the turn of a working session started with `agre run`. Agents send no Stop hook for an
+/// interrupt, so agred records the end of the turn itself.
+async fn interrupt(State(state): State<Arc<AppState>>, Path(key): Path<String>) -> Response {
+    let Some(session) = state.session(&key) else { return StatusCode::NOT_FOUND.into_response() };
+    if !matches!(session.state, SessionState::Running | SessionState::Waiting) {
+        return (StatusCode::CONFLICT, "the agent is not working on anything").into_response();
+    }
+    if !state.runs.send(&session, RunMessage::Interrupt) {
+        return (StatusCode::CONFLICT, NOT_ATTACHED).into_response();
+    }
+    let event = HookEvent::from_payload(
+        session.tool,
+        serde_json::json!({"hook_event_name": "AgreInterrupted", "session_id": session.id}),
+    );
+    state.ingest(&event);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+const NOT_ATTACHED: &str = "this session was not started with `agre run`, or it has ended";
 
 async fn feed(State(state): State<Arc<AppState>>, Path(key): Path<String>) -> Response {
     match state.store.feed(&key, FEED_LIMIT) {
@@ -197,7 +238,7 @@ async fn websocket(
 /// Everything a client needs after (re)connecting.
 fn snapshot(state: &AppState) -> Vec<ServerMessage> {
     let mut messages = Vec::new();
-    if let Ok(sessions) = state.store.sessions(SESSION_LIMIT) {
+    if let Ok(sessions) = state.sessions(SESSION_LIMIT) {
         messages.push(ServerMessage::Snapshot { sessions });
     }
     messages.push(ServerMessage::Away { away: state.is_away() });

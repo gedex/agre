@@ -1,6 +1,8 @@
 mod hook;
 mod install;
 mod probe;
+mod process;
+mod run;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -26,6 +28,12 @@ enum Command {
     Install(ScopeArgs),
     /// Remove agre's hooks, leaving every other hook in place.
     Uninstall(ScopeArgs),
+    /// Start an agent so agre can type prompts into it and interrupt it, e.g. `agre run claude`.
+    Run {
+        /// The agent command and its arguments.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Args)]
@@ -35,7 +43,7 @@ struct ScopeArgs {
     /// Install into this project's settings instead of the user-wide file.
     #[arg(long, value_name = "DIR")]
     project: Option<PathBuf>,
-    /// Seconds a blocking hook (permission, question, stop) may wait for an answer.
+    /// Seconds a blocking hook (permission, question) may wait for an answer.
     #[arg(long, default_value_t = 600)]
     timeout: u32,
     /// Print the resulting settings instead of writing them.
@@ -59,6 +67,7 @@ fn main() -> ExitCode {
         Command::Hook { tool } => hook::run(tool),
         Command::Install(args) => report(install::install(args.options())),
         Command::Uninstall(args) => report(install::uninstall(args.options())),
+        Command::Run { command } => run::run(&command),
     }
 }
 

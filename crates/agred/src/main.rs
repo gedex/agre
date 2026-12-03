@@ -2,6 +2,7 @@ mod asks;
 mod auth;
 mod ingest;
 mod recap;
+mod runs;
 mod store;
 mod web;
 
@@ -10,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use agre_core::{FeedItem, HookEvent, ServerMessage, paths};
+use agre_core::{FeedItem, HookEvent, ServerMessage, Session, paths};
 use anyhow::{Context, bail};
 use clap::Parser;
 use tokio::net::{TcpListener, UnixListener, UnixStream};
@@ -46,9 +47,12 @@ pub struct AppState {
     pub asks: asks::Asks,
     pub pairings: auth::Pairings,
     pub hold: Duration,
+    pub runs: runs::Runs,
 }
 
 const AWAY_SETTING: &str = "away";
+/// Recent sessions scanned at start to find each run's latest one.
+const RUN_SEED_LIMIT: usize = 500;
 
 impl AppState {
     pub fn remote_host(&self) -> Option<String> {
@@ -68,7 +72,10 @@ impl AppState {
         match self.store.record(event) {
             Ok(Some((session, items))) => {
                 let key = session.key();
-                let _ = self.updates.send(ServerMessage::Session { session });
+                if let Some(previous) = event.run_id().and_then(|run| self.runs.note(run, &key)) {
+                    self.broadcast_session(&previous);
+                }
+                self.send_session(session);
                 for item in &items {
                     let _ = self.updates.send(ServerMessage::Feed { key: key.clone(), item: item.clone() });
                 }
@@ -95,6 +102,32 @@ impl AppState {
             self.asks.release_all();
         }
         Ok(())
+    }
+
+    /// Sessions as clients see them: with `attached` filled in.
+    pub fn sessions(&self, limit: usize) -> anyhow::Result<Vec<Session>> {
+        let mut sessions = self.store.sessions(limit)?;
+        for session in &mut sessions {
+            session.attached = self.runs.is_attached(session);
+        }
+        Ok(sessions)
+    }
+
+    pub fn session(&self, key: &str) -> Option<Session> {
+        let mut session = self.store.session(key).ok().flatten()?;
+        session.attached = self.runs.is_attached(&session);
+        Some(session)
+    }
+
+    pub fn broadcast_session(&self, key: &str) {
+        if let Some(session) = self.session(key) {
+            let _ = self.updates.send(ServerMessage::Session { session });
+        }
+    }
+
+    fn send_session(&self, mut session: Session) {
+        session.attached = self.runs.is_attached(&session);
+        let _ = self.updates.send(ServerMessage::Session { session });
     }
 
     pub fn broadcast_asks(&self) {
@@ -125,6 +158,8 @@ async fn main() -> anyhow::Result<()> {
 
     let store = Store::open(&paths::database())?;
     let away = store.setting(AWAY_SETTING)?.as_deref() == Some("1");
+    let runs = runs::Runs::default();
+    runs.seed(&store.sessions(RUN_SEED_LIMIT)?);
     let state = Arc::new(AppState {
         store,
         updates: broadcast::channel(256).0,
@@ -136,6 +171,7 @@ async fn main() -> anyhow::Result<()> {
         asks: asks::Asks::default(),
         pairings: auth::Pairings::default(),
         hold: Duration::from_secs(args.hold_secs),
+        runs,
     });
 
     tokio::spawn(ingest::serve(unix, state.clone()));
