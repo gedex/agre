@@ -36,7 +36,7 @@ claude / codex --hook--> agre hook --unix socket--> agred (sqlite, transcript ta
 ## Milestones
 
 - M0: probe hook behaviour ([m0.md](m0.md)). Headless checks done; interactive and Codex checks are pending.
-- M1 (done): `agred` with sqlite, a Unix socket for hooks, and an HTTP API and WebSocket on localhost. The Leptos UI shows the live session list and each session's feed. Host and Origin checks and a strict content security policy are in place. The feed is built from hook payloads (prompt, tool calls, last reply). Tailing transcripts for full history and for sessions started before agred is deferred.
+- M1 (done): `agred` with sqlite, a Unix socket for hooks, and an HTTP API and WebSocket on localhost. The Leptos UI shows the live session list and each session's feed. Host and Origin checks and a strict content security policy are in place. The feed is built from hook payloads and grouped by `prompt_id` into turns. Tool items are matched by `tool_use_id` and move through pending, waiting, done, failed, denied or cancelled. The end of a turn shows "Worked for …", and the reply is rendered as markdown built into elements (raw HTML stays text). Recaps come from Claude Code transcripts (`system`/`away_summary`, an undocumented format, best effort). The feed is replayed from stored events whenever `FEED_VERSION` changes. Full transcript history, and sessions started before agred, are deferred.
 - M2: pairing, `tailscale serve`, away mode, remote allow/deny/always-allow.
 - M3: AskUserQuestion answers and Stop-hook replies.
 - M4: PWA install, Web Push, user-wide install as the default, Codex app-server questions.

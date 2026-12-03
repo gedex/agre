@@ -1,4 +1,5 @@
 mod ingest;
+mod recap;
 mod store;
 mod web;
 
@@ -30,15 +31,24 @@ pub struct AppState {
 impl AppState {
     pub fn ingest(&self, event: &HookEvent) {
         match self.store.record(event) {
-            Ok(Some((session, item))) => {
+            Ok(Some((session, items))) => {
                 let key = session.key();
                 let _ = self.updates.send(ServerMessage::Session { session });
-                if let Some(item) = item {
-                    let _ = self.updates.send(ServerMessage::Feed { key, item });
+                for item in items {
+                    let _ = self.updates.send(ServerMessage::Feed { key: key.clone(), item });
                 }
             }
             Ok(None) => {}
             Err(error) => eprintln!("agred: cannot record event: {error:#}"),
+        }
+    }
+
+    pub fn add_recap(&self, key: &str, text: &str) {
+        match self.store.add_recap(key, agre_core::event::now_ms(), text) {
+            Ok(item) => {
+                let _ = self.updates.send(ServerMessage::Feed { key: key.to_owned(), item });
+            }
+            Err(error) => eprintln!("agred: cannot record recap: {error:#}"),
         }
     }
 }
@@ -62,6 +72,7 @@ async fn main() -> anyhow::Result<()> {
     });
 
     tokio::spawn(ingest::serve(unix, state.clone()));
+    recap::spawn(state.clone());
     println!("agred: http://127.0.0.1:{}", args.port);
     axum::serve(tcp, web::router(state))
         .with_graceful_shutdown(shutdown_signal())
