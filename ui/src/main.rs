@@ -1,17 +1,25 @@
 //! agre's UI: a live list of sessions and each session's activity feed. All agent text is
-//! rendered as plain text; Leptos escapes it.
+//! rendered as text or as markdown built into elements; Leptos escapes it.
+
+mod markdown;
 
 use std::cmp::Reverse;
 
-use agre_core::{FeedItem, FeedKind, ServerMessage, Session, SessionState};
+use agre_core::feed::{DiffLine, Question, Todo, format_duration};
+use agre_core::{Body, FeedItem, FeedKind, ItemStatus, ServerMessage, Session, SessionState};
 use futures::StreamExt;
 use gloo_net::websocket::{Message, futures::WebSocket};
+use gloo_timers::callback::Interval;
 use gloo_timers::future::TimeoutFuture;
+use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use markdown::Markdown;
 
 const RECONNECT_MS: u32 = 1500;
 const DETAIL_CHARS: usize = 140;
+/// Follow new feed items only when the reader is already this close to the bottom.
+const FOLLOW_PX: i32 = 120;
 
 fn main() {
     console_error_panic_hook::set_once();
@@ -25,6 +33,9 @@ struct Ui {
     feed: RwSignal<Vec<FeedItem>>,
     connected: RwSignal<bool>,
     announcement: RwSignal<String>,
+    /// Wall clock in ms, ticking every second for elapsed timers.
+    now: RwSignal<u64>,
+    feed_ref: NodeRef<html::Section>,
 }
 
 #[component]
@@ -35,19 +46,25 @@ fn App() -> impl IntoView {
         feed: RwSignal::new(Vec::new()),
         connected: RwSignal::new(false),
         announcement: RwSignal::new(String::new()),
+        now: RwSignal::new(now_ms()),
+        feed_ref: NodeRef::new(),
     };
     spawn_local(listen(ui));
+    Interval::new(1000, move || ui.now.set(now_ms())).forget();
 
+    let feed_ref = ui.feed_ref;
     Effect::new(move |_| match ui.selected.get() {
         Some(key) => spawn_local(async move {
             let items = fetch_feed(&key).await.unwrap_or_default();
             if ui.selected.get_untracked().as_deref() == Some(key.as_str()) {
                 ui.feed.set(items);
+                scroll_to_bottom(feed_ref, true);
             }
         }),
         None => ui.feed.set(Vec::new()),
     });
 
+    let conn_label = move || if ui.connected.get() { "live" } else { "reconnecting" };
     let sorted = move || {
         let mut list = ui.sessions.get();
         list.sort_by_key(|s| (rank(s.state), Reverse(s.updated_ms)));
@@ -57,9 +74,7 @@ fn App() -> impl IntoView {
     view! {
         <header class="bar">
             <h1>"agre"</h1>
-            <span class="conn" class:ok=move || ui.connected.get()>
-                {move || if ui.connected.get() { "live" } else { "reconnecting…" }}
-            </span>
+            <span class="dot conn" class:ok=move || ui.connected.get() role="img" title=conn_label aria-label=conn_label></span>
         </header>
         <p class="visually-hidden" aria-live="polite">{move || ui.announcement.get()}</p>
         <main class="layout" class:detail-open=move || ui.selected.get().is_some()>
@@ -73,7 +88,7 @@ fn App() -> impl IntoView {
                     </ul>
                 </Show>
             </section>
-            <section class="feed" aria-label="Activity">
+            <section class="feed" aria-label="Activity" node_ref=feed_ref>
                 {move || ui.selected.get().map(|key| {
                     let title = ui.sessions.with(|list| {
                         list.iter().find(|s| s.key() == key).map(|s| format!("{} · {}", s.project(), s.tool))
@@ -83,16 +98,11 @@ fn App() -> impl IntoView {
                             <button class="back" on:click=move |_| ui.selected.set(None)>"Back"</button>
                             <h2>{title.unwrap_or_default()}</h2>
                         </div>
-                        <ol>
+                        <ol class="items">
                             <For
-                                each=move || ui.feed.get().into_iter().enumerate()
-                                key=|(index, item)| (*index, item.ts_ms)
-                                children=|(_, item)| view! {
-                                    <li class=format!("item {}", kind_class(item.kind))>
-                                        <span class="kind">{kind_label(item.kind)}</span>
-                                        <p>{item.text}</p>
-                                    </li>
-                                }
+                                each=move || ui.feed.get()
+                                key=|item| (item.id, item.status, item.meta.clone(), item.duration_ms)
+                                children=move |item| feed_item(ui, item)
                             />
                         </ol>
                     }
@@ -114,12 +124,143 @@ fn session_row(ui: Ui, session: Session) -> impl IntoView {
                 aria-current=move || active().then_some("true")
                 on:click=move |_| ui.selected.set(Some(key.clone()))
             >
-                <span class=format!("state {}", state_class(session.state))>{session.state.label()}</span>
+                <span class=format!("dot {}", state_class(session.state)) role="img" title=session.state.label() aria-label=session.state.label()></span>
                 <span class="project">{session.project().to_owned()}</span>
                 <span class="tool">{session.tool.as_str()}</span>
                 <span class="detail">{detail(&session)}</span>
             </button>
         </li>
+    }
+}
+
+fn feed_item(ui: Ui, item: FeedItem) -> AnyView {
+    let status = item.status;
+    match item.kind {
+        FeedKind::Prompt => {
+            let started = item.ts_ms;
+            view! {
+                <li class="item prompt">
+                    <p class="prompt-text">{item.title}</p>
+                    {status.is_open().then(|| view! {
+                        <p class="working">
+                            <span class="dot pending" aria-hidden="true"></span>
+                            "working · "{move || format_duration(ui.now.get().saturating_sub(started))}
+                        </p>
+                    })}
+                    {(status == ItemStatus::Cancelled).then(|| view! { <p class="status-note">"interrupted"</p> })}
+                </li>
+            }
+            .into_any()
+        }
+        FeedKind::Tool | FeedKind::Question => {
+            let note = status_note(item.kind, status);
+            let duration = item.duration_ms.filter(|ms| *ms >= 1000).map(format_duration);
+            let open_body = status == ItemStatus::Failed;
+            view! {
+                <li class=format!("item tool status-{}", status_class(status))>
+                    <div class="tool-head">
+                        <span class=format!("dot {}", status_class(status)) role="img" title=status.label() aria-label=status.label()></span>
+                        <span class="tool-name">{item.title}</span>
+                        {item.arg.map(|arg| view! { <code class="tool-arg">{arg}</code> })}
+                    </div>
+                    {(note.is_some() || item.meta.is_some() || duration.is_some()).then(|| view! {
+                        <p class="tool-meta">
+                            {note.map(|n| view! { <span class="status-note">{n}</span> })}
+                            {item.meta.map(|m| view! { <span>{m}</span> })}
+                            {duration.map(|d| view! { <span>{d}</span> })}
+                        </p>
+                    })}
+                    {item.body.map(|body| body_view(body, open_body))}
+                </li>
+            }
+            .into_any()
+        }
+        FeedKind::Message => view! {
+            <li class=format!("item message status-{}", status_class(status))>
+                {item.body.map(|body| body_view(body, true))}
+            </li>
+        }
+        .into_any(),
+        FeedKind::TurnEnd => {
+            let done_at = clock_time(item.ts_ms);
+            view! {
+                <li class=format!("item turn-end status-{}", status_class(status))>
+                    <span aria-hidden="true">"✻ "</span>{item.title}" · done "{done_at}
+                </li>
+            }
+            .into_any()
+        }
+        FeedKind::Recap => view! {
+            <li class="item recap">
+                <span class="recap-label">"recap: "</span>
+                {item.body.map(|body| body_view(body, true))}
+            </li>
+        }
+        .into_any(),
+        FeedKind::Lifecycle => view! { <li class="item lifecycle">{item.title}</li> }.into_any(),
+    }
+}
+
+fn body_view(body: Body, open: bool) -> AnyView {
+    match body {
+        Body::Markdown(text) => view! { <Markdown text=text /> }.into_any(),
+        Body::Output(text) => view! {
+            <details class="output" open=open>
+                <summary>"Output"</summary>
+                <pre>{text}</pre>
+            </details>
+        }
+        .into_any(),
+        Body::Diff(lines) => view! {
+            <details class="output" open=open>
+                <summary>"Diff"</summary>
+                <pre class="diff">{lines.into_iter().map(diff_line).collect::<Vec<_>>()}</pre>
+            </details>
+        }
+        .into_any(),
+        Body::Todos(todos) => view! { <ul class="todos">{todos.into_iter().map(todo).collect::<Vec<_>>()}</ul> }.into_any(),
+        Body::Questions(questions) => {
+            view! { <div class="questions">{questions.into_iter().map(question).collect::<Vec<_>>()}</div> }.into_any()
+        }
+    }
+}
+
+fn diff_line(line: DiffLine) -> impl IntoView {
+    let class = match line.sign {
+        '+' => "add",
+        '-' => "del",
+        _ => "ctx",
+    };
+    view! { <span class=class>{format!("{}{}\n", line.sign, line.text)}</span> }
+}
+
+fn todo(todo: Todo) -> impl IntoView {
+    let (mark, class) = match todo.status.as_str() {
+        "completed" => ("☒", "done"),
+        "in_progress" => ("◐", "active"),
+        _ => ("☐", "open"),
+    };
+    view! { <li class=class><span aria-hidden="true">{mark}" "</span>{todo.text}<span class="visually-hidden">{format!(" ({})", todo.status.replace('_', " "))}</span></li> }
+}
+
+fn question(q: Question) -> impl IntoView {
+    view! {
+        <div class="question">
+            <p>{q.question}</p>
+            <ul>{q.options.into_iter().map(|o| view! { <li>{o}</li> }).collect::<Vec<_>>()}</ul>
+        </div>
+    }
+}
+
+fn status_note(kind: FeedKind, status: ItemStatus) -> Option<&'static str> {
+    match (kind, status) {
+        (_, ItemStatus::Pending) => Some("running…"),
+        (FeedKind::Question, ItemStatus::Waiting) => Some("waiting for your answer"),
+        (_, ItemStatus::Waiting) => Some("waiting for permission"),
+        (_, ItemStatus::Failed) => Some("failed"),
+        (_, ItemStatus::Denied) => Some("denied"),
+        (_, ItemStatus::Cancelled) => Some("not run"),
+        (_, ItemStatus::Done) => None,
     }
 }
 
@@ -157,9 +298,22 @@ fn apply(ui: Ui, message: ServerMessage) {
         }
         ServerMessage::Feed { key, item } => {
             if ui.selected.get_untracked().as_deref() == Some(key.as_str()) {
-                ui.feed.update(|items| items.push(item));
+                scroll_to_bottom(ui.feed_ref, false);
+                ui.feed.update(|items| match items.iter_mut().find(|i| i.id == item.id) {
+                    Some(existing) => *existing = item,
+                    None => items.push(item),
+                });
             }
         }
+    }
+}
+
+/// Scrolls the feed to its end, unless the reader has scrolled up (`force` skips that check).
+fn scroll_to_bottom(feed: NodeRef<html::Section>, force: bool) {
+    let Some(el) = feed.get_untracked() else { return };
+    let near_bottom = el.scroll_height() - el.scroll_top() - el.client_height() < FOLLOW_PX;
+    if force || near_bottom {
+        request_animation_frame(move || el.set_scroll_top(el.scroll_height()));
     }
 }
 
@@ -174,11 +328,25 @@ fn ws_url() -> String {
     format!("{scheme}://{}/ws", location.host().unwrap_or_default())
 }
 
+fn now_ms() -> u64 {
+    js_sys::Date::now() as u64
+}
+
+/// "12:03 PM" in the browser's locale.
+fn clock_time(ts_ms: u64) -> String {
+    let date = js_sys::Date::new(&(ts_ms as f64).into());
+    let options = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&options, &"hour".into(), &"numeric".into());
+    let _ = js_sys::Reflect::set(&options, &"minute".into(), &"2-digit".into());
+    let locale = window().navigator().language().unwrap_or_else(|| "en-US".into());
+    date.to_locale_time_string_with_options(&locale, &options).into()
+}
+
 /// Sessions that need the user come first, ended ones last.
 fn rank(state: SessionState) -> u8 {
     match state {
         SessionState::Waiting => 0,
-        SessionState::Running | SessionState::Starting => 1,
+        SessionState::Running => 1,
         SessionState::Idle => 2,
         SessionState::Ended => 3,
     }
@@ -198,7 +366,6 @@ fn detail(session: &Session) -> String {
 
 fn state_class(state: SessionState) -> &'static str {
     match state {
-        SessionState::Starting => "starting",
         SessionState::Running => "running",
         SessionState::Waiting => "waiting",
         SessionState::Idle => "idle",
@@ -206,22 +373,13 @@ fn state_class(state: SessionState) -> &'static str {
     }
 }
 
-fn kind_class(kind: FeedKind) -> &'static str {
-    match kind {
-        FeedKind::Prompt => "prompt",
-        FeedKind::Tool => "tool",
-        FeedKind::Permission => "permission",
-        FeedKind::Message => "message",
-        FeedKind::Lifecycle => "lifecycle",
-    }
-}
-
-fn kind_label(kind: FeedKind) -> &'static str {
-    match kind {
-        FeedKind::Prompt => "You",
-        FeedKind::Tool => "Tool",
-        FeedKind::Permission => "Permission",
-        FeedKind::Message => "Agent",
-        FeedKind::Lifecycle => "Session",
+fn status_class(status: ItemStatus) -> &'static str {
+    match status {
+        ItemStatus::Pending => "pending",
+        ItemStatus::Waiting => "waiting",
+        ItemStatus::Done => "done",
+        ItemStatus::Failed => "failed",
+        ItemStatus::Denied => "denied",
+        ItemStatus::Cancelled => "cancelled",
     }
 }
