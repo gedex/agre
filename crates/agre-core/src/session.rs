@@ -99,7 +99,9 @@ impl Session {
                 self.current_tool = None;
             }
             "PermissionRequest" => self.state = SessionState::Waiting,
-            "PostToolUseFailure" | "PermissionDenied" => {
+            // agre's own events: a device answered a request.
+            "AgreAllowed" => self.state = SessionState::Running,
+            "PostToolUseFailure" | "PermissionDenied" | "AgreDenied" => {
                 self.state = SessionState::Running;
                 self.current_tool = None;
             }
@@ -134,6 +136,10 @@ pub enum ServerMessage {
     Feed { key: String, item: FeedItem },
     /// Sent when idle so clients can tell a quiet connection from a dead one.
     Heartbeat,
+    /// Every request currently waiting for a person.
+    Asks { asks: Vec<crate::Ask> },
+    /// Whether agred holds requests for remote devices.
+    Away { away: bool },
 }
 
 #[cfg(test)]

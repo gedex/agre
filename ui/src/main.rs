@@ -5,8 +5,12 @@ mod markdown;
 
 use std::cmp::Reverse;
 
+mod asks;
+mod devices;
+
+use agre_core::api::Status;
 use agre_core::feed::{DiffLine, Question, Todo, format_duration};
-use agre_core::{Body, FeedItem, FeedKind, ItemStatus, ServerMessage, Session, SessionState, Tool};
+use agre_core::{Ask, Body, FeedItem, FeedKind, ItemStatus, ServerMessage, Session, SessionState, Tool};
 use futures::StreamExt;
 use futures::future::Either;
 use gloo_net::websocket::{Message, futures::WebSocket};
@@ -30,8 +34,14 @@ fn main() {
 }
 
 #[derive(Clone, Copy)]
-struct Ui {
+pub struct Ui {
     sessions: RwSignal<Vec<Session>>,
+    /// Requests waiting for a person, oldest first.
+    asks: RwSignal<Vec<Ask>>,
+    away: RwSignal<bool>,
+    /// None until /api/status answers.
+    status: RwSignal<Option<Status>>,
+    devices_open: RwSignal<bool>,
     selected: RwSignal<Option<String>>,
     feed: RwSignal<Vec<FeedItem>>,
     connected: RwSignal<bool>,
@@ -45,6 +55,10 @@ struct Ui {
 fn App() -> impl IntoView {
     let ui = Ui {
         sessions: RwSignal::new(Vec::new()),
+        asks: RwSignal::new(Vec::new()),
+        away: RwSignal::new(false),
+        status: RwSignal::new(None),
+        devices_open: RwSignal::new(false),
         selected: RwSignal::new(None),
         feed: RwSignal::new(Vec::new()),
         connected: RwSignal::new(false),
@@ -53,6 +67,11 @@ fn App() -> impl IntoView {
         feed_ref: NodeRef::new(),
     };
     spawn_local(listen(ui));
+    spawn_local(async move {
+        if let Some(status) = get_json::<Status>("/api/status").await {
+            ui.status.set(Some(status));
+        }
+    });
     Interval::new(1000, move || ui.now.set(now_ms())).forget();
 
     let feed_ref = ui.feed_ref;
@@ -70,18 +89,48 @@ fn App() -> impl IntoView {
     let conn_label = move || if ui.connected.get() { "live" } else { "reconnecting" };
     let sorted = move || {
         let mut list = ui.sessions.get();
-        list.sort_by_key(|s| (rank(s.state), Reverse(s.updated_ms)));
+        let asking: Vec<String> = ui.asks.with(|asks| asks.iter().map(|a| a.key.clone()).collect());
+        list.sort_by_key(|s| (!asking.contains(&s.key()), rank(s.state), Reverse(s.updated_ms)));
         list
+    };
+    let is_local = move || ui.status.with(|s| s.as_ref().is_some_and(|s| s.local));
+    let toggle_away = move |_| {
+        let away = !ui.away.get_untracked();
+        spawn_local(async move {
+            if post_json("/api/away", &agre_core::api::AwayRequest { away }).await.is_err() {
+                ui.announcement.set("Could not change away mode".into());
+            }
+        });
     };
 
     view! {
         <header class="bar">
             <h1>"agre"</h1>
-            <span class="dot conn" class:ok=move || ui.connected.get() role="img" title=conn_label aria-label=conn_label></span>
+            <div class="bar-actions">
+                <button
+                    class="toggle"
+                    aria-pressed=move || if ui.away.get() { "true" } else { "false" }
+                    title="When on, permission requests, questions and finished turns wait here for an answer"
+                    on:click=toggle_away
+                >
+                    "Away"
+                </button>
+                <Show when=is_local>
+                    <button
+                        class="plain"
+                        aria-pressed=move || if ui.devices_open.get() { "true" } else { "false" }
+                        on:click=move |_| ui.devices_open.update(|open| *open = !*open)
+                    >
+                        "Devices"
+                    </button>
+                </Show>
+                <span class="dot conn" class:ok=move || ui.connected.get() role="img" title=conn_label aria-label=conn_label></span>
+            </div>
         </header>
         <p class="visually-hidden" aria-live="polite">{move || ui.announcement.get()}</p>
         <main class="layout" class:detail-open=move || ui.selected.get().is_some()>
             <section class="sessions" aria-label="Sessions">
+                {move || asks::needs_you(ui)}
                 <Show
                     when=move || !ui.sessions.get().is_empty()
                     fallback=|| view! { <p class="empty">"No sessions yet. Start Claude Code or Codex with agre's hooks installed."</p> }
@@ -92,7 +141,12 @@ fn App() -> impl IntoView {
                 </Show>
             </section>
             <section class="feed" aria-label="Activity" node_ref=feed_ref>
-                {move || ui.selected.get().map(|key| {
+                <Show when=move || ui.devices_open.get()>
+                    <devices::Devices ui=ui />
+                </Show>
+                {move || (!ui.devices_open.get()).then(|| ui.selected.get()).flatten().map(|key| {
+                    let ask_key = key.clone();
+                    let session_asks = move || ui.asks.get().into_iter().filter(|a| a.key == ask_key).collect::<Vec<_>>();
                     let title = ui.sessions.with(|list| {
                         list.iter().find(|s| s.key() == key).map(|s| (s.project().to_owned(), s.tool))
                     });
@@ -108,6 +162,13 @@ fn App() -> impl IntoView {
                                 children=move |item| feed_item(ui, item)
                             />
                         </ol>
+                        <div class="ask-dock">
+                            <For
+                                each=session_asks
+                                key=|ask| ask.id.clone()
+                                children=move |ask| asks::panel(ui, ask)
+                            />
+                        </div>
                     }
                 })}
             </section>
@@ -310,6 +371,17 @@ fn apply(ui: Ui, message: ServerMessage) {
             }
         }
         ServerMessage::Heartbeat => {}
+        ServerMessage::Away { away } => ui.away.set(away),
+        ServerMessage::Asks { asks } => {
+            let known: Vec<String> = ui.asks.with_untracked(|list| list.iter().map(|a| a.id.clone()).collect());
+            if let Some(new) = asks.iter().find(|a| !known.contains(&a.id)) {
+                let project = ui.sessions.with_untracked(|list| {
+                    list.iter().find(|s| s.key() == new.key).map(|s| s.project().to_owned()).unwrap_or_default()
+                });
+                ui.announcement.set(format!("{project} needs you: {}", new.title));
+            }
+            ui.asks.set(asks);
+        }
         ServerMessage::Session { session } => {
             let key = session.key();
             let was_waiting = ui.sessions.with_untracked(|list| {
@@ -345,8 +417,33 @@ fn scroll_to_bottom(feed: NodeRef<html::Section>, force: bool) {
 }
 
 async fn fetch_feed(key: &str) -> Option<Vec<FeedItem>> {
-    let response = gloo_net::http::Request::get(&format!("/api/sessions/{key}/feed")).send().await.ok()?;
+    get_json(&format!("/api/sessions/{key}/feed")).await
+}
+
+pub async fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Option<T> {
+    let response = gloo_net::http::Request::get(url).send().await.ok()?;
+    if !response.ok() {
+        return None;
+    }
     response.json().await.ok()
+}
+
+/// Sends a request and returns the server's reason when it refuses.
+pub async fn send_request(request: Result<gloo_net::http::Request, gloo_net::Error>) -> Result<gloo_net::http::Response, String> {
+    let response = request
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(|_| "agre is unreachable. Check the connection and try again.".to_owned())?;
+    if response.ok() {
+        Ok(response)
+    } else {
+        Err(response.text().await.ok().filter(|t| !t.is_empty()).unwrap_or_else(|| format!("Failed ({})", response.status())))
+    }
+}
+
+pub async fn post_json<T: serde::Serialize>(url: &str, body: &T) -> Result<(), String> {
+    send_request(gloo_net::http::Request::post(url).json(body)).await.map(|_| ())
 }
 
 fn ws_url() -> String {
@@ -355,12 +452,12 @@ fn ws_url() -> String {
     format!("{scheme}://{}/ws", location.host().unwrap_or_default())
 }
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     js_sys::Date::now() as u64
 }
 
 /// "12:03 PM" in the browser's locale.
-fn clock_time(ts_ms: u64) -> String {
+pub fn clock_time(ts_ms: u64) -> String {
     let date = js_sys::Date::new(&(ts_ms as f64).into());
     let options = js_sys::Object::new();
     let _ = js_sys::Reflect::set(&options, &"hour".into(), &"numeric".into());

@@ -315,7 +315,7 @@ fn patch_diff(patch: &str) -> Vec<DiffLine> {
         .collect()
 }
 
-fn questions(input: &Value) -> Option<Vec<Question>> {
+pub fn questions(input: &Value) -> Option<Vec<Question>> {
     let list = input.get("questions")?.as_array()?;
     Some(
         list.iter()

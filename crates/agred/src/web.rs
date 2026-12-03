@@ -1,21 +1,28 @@
 //! HTTP API, WebSocket feed and the embedded UI. Binds to localhost only; remote devices arrive
-//! through `tailscale serve`.
+//! through `tailscale serve` and must be paired. Requests made on this computer need no pairing,
+//! and only they can pair or revoke devices.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
+use agre_core::api::{AwayRequest, Pairing, Status};
+use agre_core::ask::AnswerRequest;
+use agre_core::event::now_ms;
 use agre_core::ServerMessage;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{Extension, Path, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use rust_embed::RustEmbed;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::AppState;
+use crate::asks::AnswerError;
+use crate::auth;
 
 const SESSION_LIMIT: usize = 200;
 const FEED_LIMIT: usize = 300;
@@ -27,24 +34,128 @@ const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(15);
 #[allow_missing = true]
 struct Assets;
 
+/// Who is asking: this computer, or a paired device.
+#[derive(Debug, Clone, Copy)]
+struct Client {
+    local: bool,
+    device: Option<i64>,
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
+        .route("/api/status", get(status))
         .route("/api/sessions", get(sessions))
         .route("/api/sessions/{key}/feed", get(feed))
+        .route("/api/away", post(set_away))
+        .route("/api/asks", get(list_asks))
+        .route("/api/asks/{id}", post(answer))
+        .route("/api/pair", post(pair))
+        .route("/api/devices", get(devices))
+        .route("/api/devices/{id}", delete(revoke))
+        .route("/pair/{code}", get(redeem))
         .route("/ws", get(websocket))
         .route("/", get(index))
         .route("/{*path}", get(asset))
-        .layer(middleware::from_fn_with_state(state.clone(), check_host))
+        .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
 }
 
-/// Rejects requests whose Host is not one of ours, which blocks DNS-rebinding attacks.
-async fn check_host(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
-    let host = request.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-    if state.allowed_hosts.iter().any(|allowed| allowed == host) {
-        next.run(request).await
-    } else {
-        (StatusCode::FORBIDDEN, "unknown host").into_response()
+/// Checks Host (blocks DNS rebinding), the device cookie for remote requests, and Origin for
+/// anything that changes state.
+async fn guard(State(state): State<Arc<AppState>>, mut request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    let is_local_host = state.local_hosts.iter().any(|h| h == host);
+    if !is_local_host && state.remote_host().as_deref() != Some(host) {
+        return (StatusCode::FORBIDDEN, "unknown host").into_response();
+    }
+    let local = is_local_host && !auth::forwarded(headers);
+    let device = match local {
+        true => None,
+        false => auth::token_from_cookies(headers)
+            .and_then(|token| state.store.device_for(&auth::sha256_hex(token.as_bytes()), now_ms()).ok().flatten()),
+    };
+    if !local && device.is_none() && !request.uri().path().starts_with("/pair/") {
+        return (StatusCode::UNAUTHORIZED, NOT_PAIRED).into_response();
+    }
+    if !matches!(*request.method(), Method::GET | Method::HEAD) && !same_origin(headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin request refused").into_response();
+    }
+    request.extensions_mut().insert(Client { local, device });
+    next.run(request).await
+}
+
+const NOT_PAIRED: &str = "This device is not paired with agre. On the computer running agre, open it, choose Devices, and scan the pairing code.";
+
+async fn status(State(state): State<Arc<AppState>>, Extension(client): Extension<Client>) -> Json<Status> {
+    Json(Status { local: client.local, away: state.is_away(), remote_host: state.remote_host() })
+}
+
+async fn set_away(State(state): State<Arc<AppState>>, Json(body): Json<AwayRequest>) -> Response {
+    match state.set_away(body.away) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => server_error(error),
+    }
+}
+
+async fn list_asks(State(state): State<Arc<AppState>>) -> Json<Vec<agre_core::Ask>> {
+    Json(state.asks.list())
+}
+
+async fn answer(State(state): State<Arc<AppState>>, Path(id): Path<String>, Json(body): Json<AnswerRequest>) -> Response {
+    match state.asks.answer(&id, body) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(AnswerError::Gone) => (StatusCode::CONFLICT, "already answered or no longer waiting").into_response(),
+        Err(AnswerError::Mismatch) => (StatusCode::CONFLICT, "the request changed; reload").into_response(),
+        Err(AnswerError::Invalid(reason)) => (StatusCode::BAD_REQUEST, reason).into_response(),
+    }
+}
+
+async fn pair(State(state): State<Arc<AppState>>, Extension(client): Extension<Client>) -> Response {
+    if !client.local {
+        return (StatusCode::FORBIDDEN, "pair devices from the computer running agre").into_response();
+    }
+    let Some(host) = state.refresh_remote_host() else {
+        return (StatusCode::CONFLICT, "Tailscale was not found when agred started").into_response();
+    };
+    let (code, expires_ms) = state.pairings.issue(now_ms());
+    let url = format!("https://{host}/pair/{code}");
+    match auth::qr_data_url(&url) {
+        Ok(qr) => Json(Pairing { url, qr, expires_ms }).into_response(),
+        Err(error) => server_error(error),
+    }
+}
+
+async fn redeem(State(state): State<Arc<AppState>>, Path(code): Path<String>, headers: HeaderMap) -> Response {
+    if !state.pairings.redeem(&code, now_ms()) {
+        return (StatusCode::GONE, "This pairing code expired or was already used. Make a new one on your computer.")
+            .into_response();
+    }
+    let token = auth::random_hex(32);
+    if let Err(error) = state.store.add_device(&auth::device_name(&headers), &auth::sha256_hex(token.as_bytes()), now_ms()) {
+        return server_error(error);
+    }
+    (StatusCode::SEE_OTHER, [(header::SET_COOKIE, auth::session_cookie(&token)), (header::LOCATION, "/".to_owned())]).into_response()
+}
+
+async fn devices(State(state): State<Arc<AppState>>, Extension(client): Extension<Client>) -> Response {
+    if !client.local {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match state.store.devices() {
+        Ok(devices) => Json(devices).into_response(),
+        Err(error) => server_error(error),
+    }
+}
+
+async fn revoke(State(state): State<Arc<AppState>>, Extension(client): Extension<Client>, Path(id): Path<i64>) -> Response {
+    if !client.local {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match state.store.remove_device(id) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => server_error(error),
     }
 }
 
@@ -71,34 +182,54 @@ fn same_origin(headers: &HeaderMap) -> bool {
     }
 }
 
-async fn websocket(State(state): State<Arc<AppState>>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
+async fn websocket(
+    State(state): State<Arc<AppState>>,
+    Extension(client): Extension<Client>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
     if !same_origin(&headers) {
         return (StatusCode::FORBIDDEN, "cross-origin WebSocket refused").into_response();
     }
-    upgrade.on_upgrade(move |socket| stream_updates(socket, state))
+    upgrade.on_upgrade(move |socket| stream_updates(socket, state, client))
 }
 
-async fn stream_updates(socket: WebSocket, state: Arc<AppState>) {
+/// Everything a client needs after (re)connecting.
+fn snapshot(state: &AppState) -> Vec<ServerMessage> {
+    let mut messages = Vec::new();
+    if let Ok(sessions) = state.store.sessions(SESSION_LIMIT) {
+        messages.push(ServerMessage::Snapshot { sessions });
+    }
+    messages.push(ServerMessage::Away { away: state.is_away() });
+    messages.push(ServerMessage::Asks { asks: state.asks.list() });
+    messages
+}
+
+async fn stream_updates(socket: WebSocket, state: Arc<AppState>, client: Client) {
     let (mut sink, mut incoming) = socket.split();
     let mut updates = state.updates.subscribe();
-    let snapshot = |state: &AppState| {
-        state.store.sessions(SESSION_LIMIT).ok().map(|sessions| ServerMessage::Snapshot { sessions })
-    };
-    let mut pending = snapshot(&state);
+    let mut pending: VecDeque<ServerMessage> = snapshot(&state).into();
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     heartbeat.reset();
     loop {
-        if let Some(message) = pending.take() {
+        while let Some(message) = pending.pop_front() {
             let Ok(text) = serde_json::to_string(&message) else { continue };
             if sink.send(Message::Text(text.into())).await.is_err() {
                 return;
             }
         }
         tokio::select! {
-            _ = heartbeat.tick() => pending = Some(ServerMessage::Heartbeat),
+            _ = heartbeat.tick() => {
+                // A revoked device loses its live feed within one heartbeat.
+                if client.device.is_some_and(|id| !state.store.device_exists(id)) {
+                    let _ = sink.send(Message::Close(None)).await;
+                    return;
+                }
+                pending.push_back(ServerMessage::Heartbeat);
+            }
             update = updates.recv() => match update {
-                Ok(message) => pending = Some(message),
-                Err(RecvError::Lagged(_)) => pending = snapshot(&state),
+                Ok(message) => pending.push_back(message),
+                Err(RecvError::Lagged(_)) => pending.extend(snapshot(&state)),
                 Err(RecvError::Closed) => return,
             },
             incoming = incoming.next() => match incoming {

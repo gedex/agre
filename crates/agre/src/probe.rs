@@ -18,6 +18,15 @@ pub struct Probe {
     pub answer_questions: Option<AnswerVia>,
     /// Continue a stopping session with this text as the next instruction (once per stop).
     pub stop_reply: Option<String>,
+    /// Halt the agent (`continue: false`) from this tool event.
+    pub halt: Option<HaltAt>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HaltAt {
+    PreToolUse,
+    PostToolUse,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -45,7 +54,18 @@ impl Probe {
 
     pub fn respond(&self, event: &HookEvent) -> Option<Value> {
         let asking = event.tool_name.as_deref() == Some("AskUserQuestion");
+        let halt = json!({"continue": false, "stopReason": "Stopped from agre."});
         match event.event.as_str() {
+            "PreToolUse" if self.halt == Some(HaltAt::PreToolUse) => {
+                let mut out = halt;
+                out["hookSpecificOutput"] = json!({
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": "Stopped from agre.",
+                });
+                Some(out)
+            }
+            "PostToolUse" if self.halt == Some(HaltAt::PostToolUse) => Some(halt),
             "PreToolUse" if asking && self.answer_questions == Some(AnswerVia::PreToolUse) => {
                 let input = with_first_answers(event.tool_input()?)?;
                 Some(json!({"hookSpecificOutput": {

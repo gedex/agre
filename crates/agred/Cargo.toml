@@ -9,11 +9,15 @@ rust-version.workspace = true
 [dependencies]
 agre-core.workspace = true
 anyhow.workspace = true
+base64 = "0.22"
 axum = { version = "0.8", features = ["ws"] }
 clap.workspace = true
 futures-util = "0.3"
+getrandom = "0.3"
 libc = "0.2"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 rust-embed = { version = "8", features = ["mime-guess"] }
 serde_json.workspace = true
+sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "io-util", "signal", "fs", "time"] }

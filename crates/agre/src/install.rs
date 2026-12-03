@@ -16,7 +16,7 @@ pub struct Options {
 }
 
 /// Events that wait for an answer get the long timeout; the rest only report.
-const BLOCKING_EVENTS: &[&str] = &["PreToolUse", "PermissionRequest", "Stop"];
+const BLOCKING_EVENTS: &[&str] = &["PreToolUse", "PermissionRequest"];
 const REPORT_TIMEOUT_SECS: u32 = 10;
 
 fn events(tool: Tool) -> &'static [&'static str] {

@@ -6,18 +6,30 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use agre_core::feed::{self, Body, FeedItem, FeedKind, ItemStatus};
+use agre_core::api::Device;
 use agre_core::{HookEvent, Session, Tool};
 use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 
 /// Bump when feed or session derivation changes; both are then replayed from stored events.
-const FEED_VERSION: i64 = 7;
+const FEED_VERSION: i64 = 9;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sessions (key TEXT PRIMARY KEY, json TEXT NOT NULL, updated_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, key TEXT NOT NULL, ts_ms INTEGER NOT NULL, event TEXT NOT NULL, raw TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS devices (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_sha TEXT NOT NULL UNIQUE,
+    created_ms INTEGER NOT NULL,
+    last_seen_ms INTEGER NOT NULL
+);
 ";
+
+/// Seen times are written at most this often per device.
+const SEEN_RESOLUTION_MS: u64 = 60_000;
 
 const FEED_SCHEMA: &str = "
 DROP TABLE IF EXISTS feed;
@@ -96,6 +108,67 @@ impl Store {
         let mut item = FeedItem::new(ts_ms, FeedKind::Recap, ItemStatus::Done, "Recap");
         item.body = Some(Body::Markdown(feed::clip(text)));
         insert(&conn, key, item, None)
+    }
+
+    pub fn setting(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| row.get(0)).optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_device(&self, name: &str, token_sha: &str, now: u64) -> anyhow::Result<i64> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO devices (name, token_sha, created_ms, last_seen_ms) VALUES (?1, ?2, ?3, ?3)",
+            params![name, token_sha, now as i64],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// The paired device holding this token, marking it as seen.
+    pub fn device_for(&self, token_sha: &str, now: u64) -> anyhow::Result<Option<i64>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let id: Option<i64> =
+            conn.query_row("SELECT id FROM devices WHERE token_sha = ?1", [token_sha], |row| row.get(0)).optional()?;
+        if let Some(id) = id {
+            conn.execute(
+                "UPDATE devices SET last_seen_ms = ?1 WHERE id = ?2 AND last_seen_ms < ?3",
+                params![now as i64, id, now.saturating_sub(SEEN_RESOLUTION_MS) as i64],
+            )?;
+        }
+        Ok(id)
+    }
+
+    pub fn device_exists(&self, id: i64) -> bool {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.query_row("SELECT 1 FROM devices WHERE id = ?1", [id], |_| Ok(())).optional().ok().flatten().is_some()
+    }
+
+    pub fn devices(&self) -> anyhow::Result<Vec<Device>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare("SELECT id, name, created_ms, last_seen_ms FROM devices ORDER BY id")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Device {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                created_ms: row.get::<_, i64>(2)? as u64,
+                last_seen_ms: row.get::<_, i64>(3)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn remove_device(&self, id: i64) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute("DELETE FROM devices WHERE id = ?1", [id])? > 0)
     }
 
     /// Most recently active sessions first.
@@ -213,6 +286,17 @@ fn apply_feed(tx: &Transaction, key: &str, event: &HookEvent) -> anyhow::Result<
                 }
             };
             changed.push(item);
+        }
+        "AgreAllowed" | "AgreDenied" => {
+            if let Some(mut item) = latest_open_tool(tx, key, tool)? {
+                let allowed = event.event == "AgreAllowed";
+                item.status = if allowed { ItemStatus::Pending } else { ItemStatus::Denied };
+                if !allowed {
+                    item.meta = Some("denied from agre".to_owned());
+                }
+                update(tx, &item)?;
+                changed.push(item);
+            }
         }
         "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => {
             let found = match tool_use_id {

@@ -1,3 +1,5 @@
+mod asks;
+mod auth;
 mod ingest;
 mod recap;
 mod store;
@@ -5,8 +7,10 @@ mod web;
 
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use agre_core::{HookEvent, ServerMessage, paths};
+use agre_core::{FeedItem, HookEvent, ServerMessage, paths};
 use anyhow::{Context, bail};
 use clap::Parser;
 use tokio::net::{TcpListener, UnixListener, UnixStream};
@@ -20,27 +24,81 @@ struct Args {
     /// Port for the web UI and API on 127.0.0.1.
     #[arg(long, default_value_t = 7878)]
     port: u16,
+    /// How long a request waits for a device in away mode. Keep it under the hooks' timeout
+    /// (600 s by default) so the agent falls back to its own prompt instead of timing out.
+    #[arg(long, default_value_t = 540)]
+    hold_secs: u64,
+    /// The name devices use to reach agred; found from Tailscale when not given.
+    #[arg(long)]
+    remote_host: Option<String>,
 }
 
 pub struct AppState {
     pub store: Store,
     pub updates: broadcast::Sender<ServerMessage>,
-    pub allowed_hosts: Vec<String>,
+    /// Host headers for requests made on this computer.
+    pub local_hosts: Vec<String>,
+    /// `host[:port]` devices reach through `tailscale serve`; refreshed when pairing unless pinned.
+    remote_host: std::sync::RwLock<Option<String>>,
+    remote_pinned: bool,
+    port: u16,
+    pub away: AtomicBool,
+    pub asks: asks::Asks,
+    pub pairings: auth::Pairings,
+    pub hold: Duration,
 }
 
+const AWAY_SETTING: &str = "away";
+
 impl AppState {
-    pub fn ingest(&self, event: &HookEvent) {
+    pub fn remote_host(&self) -> Option<String> {
+        self.remote_host.read().unwrap().clone()
+    }
+
+    /// Looks up Tailscale again, in case `tailscale serve` changed since agred started.
+    pub fn refresh_remote_host(&self) -> Option<String> {
+        if !self.remote_pinned {
+            *self.remote_host.write().unwrap() = auth::tailnet_host(self.port);
+        }
+        self.remote_host()
+    }
+
+    /// Records an event, broadcasts what changed, and returns the changed feed items.
+    pub fn ingest(&self, event: &HookEvent) -> Vec<FeedItem> {
         match self.store.record(event) {
             Ok(Some((session, items))) => {
                 let key = session.key();
                 let _ = self.updates.send(ServerMessage::Session { session });
-                for item in items {
-                    let _ = self.updates.send(ServerMessage::Feed { key: key.clone(), item });
+                for item in &items {
+                    let _ = self.updates.send(ServerMessage::Feed { key: key.clone(), item: item.clone() });
                 }
+                items
             }
-            Ok(None) => {}
-            Err(error) => eprintln!("agred: cannot record event: {error:#}"),
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                eprintln!("agred: cannot record event: {error:#}");
+                Vec::new()
+            }
         }
+    }
+
+    pub fn is_away(&self) -> bool {
+        self.away.load(Ordering::SeqCst)
+    }
+
+    /// Turning away mode off hands every waiting request back to the agent's own prompt.
+    pub fn set_away(&self, away: bool) -> anyhow::Result<()> {
+        self.store.set_setting(AWAY_SETTING, if away { "1" } else { "0" })?;
+        self.away.store(away, Ordering::SeqCst);
+        let _ = self.updates.send(ServerMessage::Away { away });
+        if !away {
+            self.asks.release_all();
+        }
+        Ok(())
+    }
+
+    pub fn broadcast_asks(&self) {
+        let _ = self.updates.send(ServerMessage::Asks { asks: self.asks.list() });
     }
 
     pub fn add_recap(&self, key: &str, text: &str) {
@@ -65,15 +123,28 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("cannot listen on 127.0.0.1:{}", args.port))?;
 
+    let store = Store::open(&paths::database())?;
+    let away = store.setting(AWAY_SETTING)?.as_deref() == Some("1");
     let state = Arc::new(AppState {
-        store: Store::open(&paths::database())?,
+        store,
         updates: broadcast::channel(256).0,
-        allowed_hosts: vec![format!("127.0.0.1:{}", args.port), format!("localhost:{}", args.port)],
+        local_hosts: vec![format!("127.0.0.1:{}", args.port), format!("localhost:{}", args.port)],
+        remote_pinned: args.remote_host.is_some(),
+        remote_host: std::sync::RwLock::new(args.remote_host.or_else(|| auth::tailnet_host(args.port))),
+        port: args.port,
+        away: AtomicBool::new(away),
+        asks: asks::Asks::default(),
+        pairings: auth::Pairings::default(),
+        hold: Duration::from_secs(args.hold_secs),
     });
 
     tokio::spawn(ingest::serve(unix, state.clone()));
     recap::spawn(state.clone());
     println!("agred: http://127.0.0.1:{}", args.port);
+    match state.remote_host() {
+        Some(host) => println!("agred: devices reach https://{host} once `tailscale serve` proxies to port {}", args.port),
+        None => println!("agred: Tailscale not found; pairing other devices is off"),
+    }
     axum::serve(tcp, web::router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await?;

@@ -15,8 +15,9 @@ gloo-timers = { version = "0.3", features = ["futures"] }
 js-sys = "0.3"
 leptos = { version = "0.8", features = ["csr"] }
 pulldown-cmark = { version = "0.13", default-features = false }
+serde = "1"
 serde_json = "1"
-web-sys = { version = "0.3", features = ["Element", "Location", "Navigator", "Window"] }
+web-sys = { version = "0.3", features = ["Element", "HtmlElement", "KeyboardEvent", "Location", "Navigator", "Window"] }
 
 [profile.release]
 opt-level = "z"

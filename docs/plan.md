@@ -12,7 +12,7 @@ claude / codex --hook--> agre hook --unix socket--> agred (sqlite, transcript ta
 
 - `agre hook`: one binary for every event, about 3 ms per call. It fails open: on any error or timeout it prints nothing, so the agent's normal terminal prompt appears.
 - Away mode: at the desk, hooks report and return immediately. Away, blocking hooks wait for a device. It is switched from any device or automatically after host idle time, so a waiting hook never locks you out of the terminal.
-- Replies: in away mode, the Stop hook holds the finished turn and returns the reply as the next instruction. There is no tmux, so replies cannot interrupt a running turn.
+- Replies: not through hooks. A Stop hook's `reason` is hook feedback, and Claude rightly refuses to treat it as the user's approval ("yes, commit it" was declined five times in a row). Parked: a Claude Code channel (`notifications/claude/channel`, research preview, needs `--dangerously-load-development-channels server:agre` per session). Remote Control covers Claude replies from the phone otherwise.
 - UI: a Leptos (WebAssembly) PWA served by `agred`. A Tauri wrapper for a native app or a menu bar app comes later.
 
 ## Per-agent support
@@ -22,14 +22,14 @@ claude / codex --hook--> agre hook --unix socket--> agred (sqlite, transcript ta
 | Monitor | hooks, status line (cost and context), transcripts | hooks, transcripts |
 | Approve | PermissionRequest allow/deny, `updatedPermissions` for always-allow | PermissionRequest allow/deny |
 | Questions | AskUserQuestion via `updatedInput.answers` | only through the app-server (`tool/requestUserInput`, experimental) |
-| Reply | Stop `block` + `reason` | Stop `block` + `reason` |
+| Reply | none yet; channel parked (Stop `reason` is hook feedback, not the user) | not yet |
 
 ## Security (personal use)
 
 - `agred` binds to 127.0.0.1 only. `tailscale serve` provides tailnet-only HTTPS with a trusted certificate.
-- Devices pair with a one-time QR code (about 2 minutes, single use) for a 256-bit token. Only a hash is stored. The token is sent as an `HttpOnly; Secure; SameSite=Strict` cookie and can be revoked.
+- Devices pair with a one-time QR code (about 2 minutes, single use) for a 256-bit token. Only a hash is stored. The token is sent as an `HttpOnly; Secure; SameSite=Lax` cookie and can be revoked (Lax so the cookie survives the redirect after scanning; every state change also needs a matching Origin). Requests through a proxy (`X-Forwarded-*`, `Tailscale-User-Login`) are never treated as local.
 - The Origin header is checked on the WebSocket upgrade and on every POST.
-- An approval carries `{request_id, sha256(tool_input)}`: it must match a pending request, the first answer wins, and replays are ignored.
+- An answer carries `{ask id, sha256(event, tool_name, tool_input, last message)}`: it must match a pending request and fit its kind, the first answer wins, and later ones get 409.
 - Agent output is untrusted: render it as text with a strict content security policy. Push payloads carry no commands or code.
 - The hook socket has mode 0600, and the daemon checks the peer's user on every connection.
 
@@ -37,6 +37,5 @@ claude / codex --hook--> agre hook --unix socket--> agred (sqlite, transcript ta
 
 - M0: probe hook behaviour ([m0.md](m0.md)). Headless checks done; interactive and Codex checks are pending.
 - M1 (done): `agred` with sqlite, a Unix socket for hooks, and an HTTP API and WebSocket on localhost. The Leptos UI shows the live session list and each session's feed. Host and Origin checks and a strict content security policy are in place. The feed is built from hook payloads and grouped by `prompt_id` into turns. Tool items are matched by `tool_use_id` and move through pending, waiting, done, failed, denied or cancelled. The end of a turn shows "Worked for …", and the reply is rendered as markdown built into elements (raw HTML stays text). Recaps come from Claude Code transcripts (`system`/`away_summary`, an undocumented format, best effort). The feed is replayed from stored events whenever `FEED_VERSION` changes. Full transcript history, and sessions started before agred, are deferred.
-- M2: pairing, `tailscale serve`, away mode, remote allow/deny/always-allow.
-- M3: AskUserQuestion answers and Stop-hook replies.
-- M4: PWA install, Web Push, user-wide install as the default, Codex app-server questions.
+- M2 + M3 (done, built together as "asks"): holdable events (PermissionRequest, Claude's AskUserQuestion via PreToolUse) send `"hold": true` on the socket. agred replies `Done` at once unless Away is on; then `Held`, a pending ask broadcast to every device, and `Done` with the hook output on the first valid answer, after `--hold-secs`, when Away is turned off, or never (the hook's connection closing means the agent stopped waiting). The hook gives up if `Held` does not arrive within 2 s, so an old or missing agred never stalls an agent. Answers are recorded as agre's own events (`AgreAllowed`, `AgreDenied`) so the feed survives rebuilds. Holding Stop for a reply was built and removed: Claude answered a harmless question sent that way but refused to act on "yes, commit it", since hook output is not the user. Verified with Claude: allow, "always allow" (written to `.claude/settings.local.json`, not asked again), deny, release, AskUserQuestion in an interactive session. Unverified: Codex PermissionRequest, what the terminal shows while a request is held. Stop from agre is parked: hooks can only stop at the next tool call, and an immediate interrupt needs agre to own the session.
+- M4: PWA install and Web Push, so a held request reaches you without agre open; then Codex app-server questions.
