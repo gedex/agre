@@ -3,8 +3,10 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use agre_core::event::now_ms;
 use agre_core::{HookEvent, Tool, paths};
@@ -27,7 +29,9 @@ fn handle(tool: Tool) -> anyhow::Result<Option<Value>> {
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
     let event = HookEvent::from_payload(tool, serde_json::from_str(&input)?);
-    append_line(&paths::events_log(), &serde_json::to_value(&event)?)?;
+    let line = serde_json::to_value(&event)?;
+    append_line(&paths::events_log(), &line)?;
+    send_to_daemon(&line);
 
     let response = Probe::load().respond(&event);
     if let Some(output) = &response {
@@ -35,6 +39,13 @@ fn handle(tool: Tool) -> anyhow::Result<Option<Value>> {
         append_line(&paths::events_log(), &line)?;
     }
     Ok(response)
+}
+
+/// Best effort: when agred is not running the event is only in the log file.
+fn send_to_daemon(line: &Value) {
+    let Ok(mut stream) = UnixStream::connect(paths::socket()) else { return };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let _ = writeln!(stream, "{line}");
 }
 
 fn append_line(path: &Path, value: &Value) -> anyhow::Result<()> {

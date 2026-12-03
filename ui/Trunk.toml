@@ -1,0 +1,6 @@
+[build]
+target = "index.html"
+dist = "dist"
+# Stable names and no inline loader, so the strict CSP (script-src 'self') can load boot.js.
+filehash = false
+inject_scripts = false

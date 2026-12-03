@@ -1,0 +1,22 @@
+[package]
+name = "agre-ui"
+description = "agre's web UI, served by agred."
+version = "0.1.0"
+edition = "2024"
+license = "0BSD"
+publish = false
+
+[dependencies]
+agre-core = { path = "../crates/agre-core" }
+console_error_panic_hook = "0.1"
+futures = "0.3"
+gloo-net = { version = "0.6", default-features = false, features = ["http", "json", "websocket"] }
+gloo-timers = { version = "0.3", features = ["futures"] }
+leptos = { version = "0.8", features = ["csr"] }
+serde_json = "1"
+web-sys = { version = "0.3", features = ["Location", "Window"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
