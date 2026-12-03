@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[package.metadata.dist]
+dist = false
+
 [dependencies]
 agre-core.workspace = true
 anyhow.workspace = true

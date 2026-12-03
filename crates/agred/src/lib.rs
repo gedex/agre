@@ -1,3 +1,5 @@
+//! agred, agre's daemon: tracks agent sessions from hook events and serves the UI and API.
+
 mod asks;
 mod auth;
 mod ingest;
@@ -144,8 +146,12 @@ impl AppState {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// The `agred` command. Shipped as a binary of the `agre` package, so one install brings both.
+pub fn main() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(serve())
+}
+
+async fn serve() -> anyhow::Result<()> {
     let args = Args::parse();
     let home = paths::agre_home();
     std::fs::create_dir_all(&home)?;

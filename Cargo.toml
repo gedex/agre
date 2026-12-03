@@ -8,6 +8,8 @@ exclude = ["ui"]
 version = "0.1.0"
 edition = "2024"
 license = "0BSD"
+repository = "https://github.com/gedex/agre"
+homepage = "https://github.com/gedex/agre"
 rust-version = "1.85"
 
 [workspace.dependencies]
@@ -21,3 +23,7 @@ toml = "0.9"
 [profile.release]
 lto = "thin"
 strip = true
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"

@@ -1,0 +1,8 @@
+- name: Install the UI toolchain
+  uses: taiki-e/install-action@v2
+  with:
+    tool: trunk
+- name: Build the UI
+  run: |
+    rustup target add wasm32-unknown-unknown
+    cd ui && trunk build --release

@@ -5,9 +5,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+default-run = "agre"
 
 [dependencies]
 agre-core.workspace = true
+agred = { path = "../agred" }
 anyhow.workspace = true
 clap.workspace = true
 libc = "0.2"

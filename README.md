@@ -2,17 +2,30 @@
 
 Monitor, approve and answer coding-agent sessions (Claude Code, Codex) from any of your devices. One host runs the agents and `agred`. Phones and other computers connect over Tailscale and only watch or respond.
 
-Status: M1, a live session list on localhost. Approvals from other devices arrive in M2. See [docs/plan.md](docs/plan.md) and [docs/m0.md](docs/m0.md).
+Status: watch sessions, answer permission requests and questions from a paired phone, and send prompts or stop a turn in sessions started with `agre run`. See [docs/plan.md](docs/plan.md).
 
-## Build
+## Install
+
+macOS (Apple Silicon or Intel):
+
+```sh
+brew install gedex/tap/agre
+```
+
+Without Homebrew: `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/gedex/agre/releases/latest/download/agre-installer.sh | sh`. Both install `agre` and `agred`.
+
+## Build from source
 
 Needs Rust with the `wasm32-unknown-unknown` target and [trunk](https://trunkrs.dev).
 
 ```sh
 (cd ui && trunk build --release)   # the UI is embedded into agred, so build it first
-cargo install --path crates/agre
-cargo install --path crates/agred
+cargo install --path crates/agre   # installs agre and agred
 ```
+
+## Release
+
+Bump `version` in `Cargo.toml`, commit, then tag and push: `git tag v0.1.1 && git push --tags`. GitHub Actions ([dist](https://opensource.axo.dev/cargo-dist/)) builds both Macs, publishes a GitHub Release and updates the formula in `gedex/homebrew-tap` (needs the `HOMEBREW_TAP_TOKEN` secret). After changing `dist-workspace.toml`, run `dist generate`.
 
 ## Use
 
@@ -22,8 +35,12 @@ agre install --tool codex             # user-wide: ~/.codex/hooks.json, then tru
 agre install --tool claude --project DIR   # one project only
 agre uninstall --tool claude          # removes only agre's entries
 
-agred                                 # http://127.0.0.1:7878
+agre service install                  # run agred in the background, now and at every login (macOS)
+agre service status                   # or: agre service uninstall
+agred                                 # or run it in a terminal yourself: http://127.0.0.1:7878
 ```
+
+`agre service install` registers a launchd agent (`~/Library/LaunchAgents/io.github.gedex.agred.plist`) that restarts agred if it stops and logs to `~/.agre/agred.log`. It records your current `PATH` so agred can find `tailscale`; run it again after moving things around.
 
 The first install keeps a backup of the original file next to it as `*.agre-backup`. Hooks keep working when `agred` is not running; events then only go to `~/.agre/events.jsonl`.
 

@@ -3,6 +3,7 @@ mod install;
 mod probe;
 mod process;
 mod run;
+mod service;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -28,12 +29,28 @@ enum Command {
     Install(ScopeArgs),
     /// Remove agre's hooks, leaving every other hook in place.
     Uninstall(ScopeArgs),
+    /// Run agred in the background, started at login (macOS).
+    #[command(subcommand)]
+    Service(ServiceCommand),
     /// Start an agent so agre can type prompts into it and interrupt it, e.g. `agre run claude`.
     Run {
         /// The agent command and its arguments.
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum ServiceCommand {
+    /// Start agred now and at every login; restarts it if it stops.
+    Install {
+        #[arg(long, default_value_t = 7878)]
+        port: u16,
+    },
+    /// Stop agred and remove it from login.
+    Uninstall,
+    /// Show whether the agred service is running.
+    Status,
 }
 
 #[derive(Args)]
@@ -68,6 +85,9 @@ fn main() -> ExitCode {
         Command::Install(args) => report(install::install(args.options())),
         Command::Uninstall(args) => report(install::uninstall(args.options())),
         Command::Run { command } => run::run(&command),
+        Command::Service(ServiceCommand::Install { port }) => report(service::install(port)),
+        Command::Service(ServiceCommand::Uninstall) => report(service::uninstall()),
+        Command::Service(ServiceCommand::Status) => report(service::status()),
     }
 }
 
