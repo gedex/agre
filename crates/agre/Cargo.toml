@@ -1,0 +1,15 @@
+[package]
+name = "agre"
+description = "Monitor, approve and answer coding-agent sessions from any of your devices."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+agre-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
