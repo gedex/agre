@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 
 /// Bump when feed or session derivation changes; both are then replayed from stored events.
-const FEED_VERSION: i64 = 4;
+const FEED_VERSION: i64 = 7;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sessions (key TEXT PRIMARY KEY, json TEXT NOT NULL, updated_ms INTEGER NOT NULL);
@@ -150,7 +150,8 @@ fn rebuild_feed(conn: &mut Connection) -> anyhow::Result<()> {
 fn apply_feed(tx: &Transaction, key: &str, event: &HookEvent) -> anyhow::Result<Vec<FeedItem>> {
     let raw = &event.raw;
     let text = |field: &str| raw.get(field).and_then(Value::as_str);
-    let turn = text("prompt_id").map(str::to_owned);
+    // Claude Code calls a turn `prompt_id`; Codex calls it `turn_id`.
+    let turn = text("prompt_id").or(text("turn_id")).map(str::to_owned);
     let tool = event.tool_name.as_deref().unwrap_or("tool");
     let tool_use_id = text("tool_use_id");
     let mut changed = Vec::new();
@@ -245,11 +246,16 @@ fn apply_feed(tx: &Transaction, key: &str, event: &HookEvent) -> anyhow::Result<
         }
         "Stop" | "StopFailure" => {
             changed.extend(close_open(tx, key, &[FeedKind::Tool, FeedKind::Question])?);
-            let prompt = latest_prompt(tx, key, turn.as_deref())?;
-            if let Some(mut prompt) = prompt.clone().filter(|p| p.status.is_open()) {
-                prompt.status = ItemStatus::Done;
-                update(tx, &prompt)?;
-                changed.push(prompt);
+            let prompt = turn_start(tx, key, turn.as_deref())?;
+            let open_prompts = query_items(
+                tx,
+                "WHERE key = ?1 AND kind = 'prompt' AND status IN ('pending', 'waiting') ORDER BY id",
+                params![key],
+            )?;
+            for mut open in open_prompts {
+                open.status = ItemStatus::Done;
+                update(tx, &open)?;
+                changed.push(open);
             }
             let failed = event.event == "StopFailure";
             if let Some(message) = text("last_assistant_message").filter(|m| !m.trim().is_empty()) {
@@ -369,12 +375,12 @@ fn latest_open_tool(conn: &Connection, key: &str, tool: &str) -> anyhow::Result<
     .pop())
 }
 
-/// The prompt that started `turn`, or the latest prompt when the turn is unknown.
-fn latest_prompt(conn: &Connection, key: &str, turn: Option<&str>) -> anyhow::Result<Option<FeedItem>> {
+/// The first prompt of `turn`, or the latest prompt when the turn is unknown.
+fn turn_start(conn: &Connection, key: &str, turn: Option<&str>) -> anyhow::Result<Option<FeedItem>> {
     let by_turn = match turn {
         Some(turn) => query_items(
             conn,
-            "WHERE key = ?1 AND kind = 'prompt' AND turn = ?2 ORDER BY id DESC LIMIT 1",
+            "WHERE key = ?1 AND kind = 'prompt' AND turn = ?2 ORDER BY id LIMIT 1",
             params![key, turn],
         )?
         .pop(),
@@ -525,6 +531,25 @@ mod tests {
         rebuild_feed(&mut conn).unwrap();
         drop(conn);
         assert_eq!(feed_summary(&store, "claude:a"), before);
+    }
+
+    #[test]
+    fn codex_turns_group_by_turn_id() {
+        let store = Store::in_memory().unwrap();
+        let codex = |ts, payload: Value| {
+            let mut raw = payload;
+            raw["session_id"] = json!("c");
+            let mut event = HookEvent::from_payload(Tool::Codex, raw);
+            event.ts_ms = ts;
+            store.record(&event).unwrap();
+        };
+        codex(0, json!({"hook_event_name": "UserPromptSubmit", "prompt": "hi", "turn_id": "t1"}));
+        codex(500, json!({"hook_event_name": "UserPromptSubmit", "prompt": "and this", "turn_id": "t1"}));
+        codex(5_000, json!({"hook_event_name": "Stop", "turn_id": "t1", "last_assistant_message": "done"}));
+        let titles: Vec<(FeedKind, ItemStatus, String)> = feed_summary(&store, "codex:c");
+        assert_eq!(titles[0], (FeedKind::Prompt, ItemStatus::Done, "hi".to_owned()));
+        assert_eq!(titles[1], (FeedKind::Prompt, ItemStatus::Done, "and this".to_owned()));
+        assert_eq!(titles[3], (FeedKind::TurnEnd, ItemStatus::Done, "Worked for 5s".to_owned()));
     }
 
     #[test]

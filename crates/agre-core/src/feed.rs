@@ -123,7 +123,7 @@ pub fn tool_title(tool: &str, input: Option<&Value>, cwd: Option<&str>) -> (Stri
     let field = |key: &str| input.and_then(|i| i.get(key)).and_then(string_or_words);
     let path = |key: &str| field(key).map(|p| relative(&p, cwd));
     let (name, arg) = match tool {
-        "Bash" | "shell" | "exec_command" | "local_shell" => ("Bash".to_owned(), field("command").or(field("cmd"))),
+        "Bash" | "shell" | "exec" | "exec_command" | "local_shell" | "unified_exec" => ("Bash".to_owned(), field("command").or(field("cmd"))),
         "Read" => ("Read".to_owned(), path("file_path")),
         "Edit" | "MultiEdit" => ("Update".to_owned(), path("file_path")),
         "Write" => ("Write".to_owned(), path("file_path")),
@@ -132,9 +132,10 @@ pub fn tool_title(tool: &str, input: Option<&Value>, cwd: Option<&str>) -> (Stri
         "Glob" => ("Search".to_owned(), field("pattern")),
         "WebFetch" => ("Fetch".to_owned(), field("url")),
         "WebSearch" => ("Web search".to_owned(), field("query")),
+        "webrun" | "web_search" => ("Web".to_owned(), web_targets(input)),
         "Task" | "Agent" => ("Agent".to_owned(), field("description")),
         "TodoWrite" | "update_plan" => ("Update todos".to_owned(), None),
-        "apply_patch" => ("Patch".to_owned(), None),
+        "apply_patch" => ("Update".to_owned(), patch_text(input).map(|p| patch_files(&p, cwd).join(", ")).filter(|f| !f.is_empty())),
         other => match other.strip_prefix("mcp__") {
             Some(rest) => {
                 let (server, name) = rest.split_once("__").unwrap_or((rest, ""));
@@ -188,16 +189,14 @@ pub fn tool_result(tool: &str, input: Option<&Value>, response: Option<&Value>) 
     let Some(response) = response else { return (None, None) };
     let num = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64);
     match tool {
-        "Bash" | "shell" | "exec_command" | "local_shell" => {
-            let text = |key: &str| response.get(key).and_then(Value::as_str).unwrap_or("").trim_end();
-            let output = [text("stdout"), text("stderr")]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
+        "Bash" | "shell" | "exec" | "exec_command" | "local_shell" | "unified_exec" => {
+            let output = shell_output(response);
             let lines = output.lines().count();
+            let exit = response.get("exit_code").and_then(Value::as_i64).filter(|code| *code != 0);
             let meta = if response.get("interrupted").and_then(Value::as_bool) == Some(true) {
                 "interrupted".to_owned()
+            } else if let Some(code) = exit {
+                format!("exit {code}")
             } else if lines == 0 {
                 "no output".to_owned()
             } else {
@@ -205,6 +204,13 @@ pub fn tool_result(tool: &str, input: Option<&Value>, response: Option<&Value>) 
             };
             let body = (lines > 0).then(|| Body::Output(head(&output, MAX_OUTPUT_LINES)));
             (Some(meta), body)
+        }
+        "apply_patch" => {
+            let Some(patch) = patch_text(input) else { return (None, None) };
+            let lines: Vec<DiffLine> = patch_diff(&patch);
+            let added = lines.iter().filter(|l| l.sign == '+').count();
+            let removed = lines.iter().filter(|l| l.sign == '-').count();
+            (Some(format!("+{added} −{removed}")), Some(Body::Diff(lines.into_iter().take(MAX_DIFF_LINES).collect())))
         }
         "Read" => {
             let lines = response.get("file").and_then(|f| num(f, "numLines"));
@@ -245,6 +251,68 @@ pub fn tool_result(tool: &str, input: Option<&Value>, response: Option<&Value>) 
         }
         _ => (None, None),
     }
+}
+
+/// Shell output from Claude (`stdout`/`stderr`) or Codex (a string, or `output`-style fields).
+fn shell_output(response: &Value) -> String {
+    if let Some(text) = response.as_str() {
+        return text.trim_end().to_owned();
+    }
+    let text = |key: &str| response.get(key).and_then(Value::as_str).unwrap_or("").trim_end();
+    let combined = ["output", "aggregated_output", "formatted_output"].into_iter().map(text).find(|s| !s.is_empty());
+    match combined {
+        Some(output) => output.to_owned(),
+        None => [text("stdout"), text("stderr")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"),
+    }
+}
+
+/// Pages opened and queries searched by Codex's web tool.
+fn web_targets(input: Option<&Value>) -> Option<String> {
+    let input = input?;
+    let list = |key: &str, field: &str| -> Vec<String> {
+        input
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(|i| i.get(field).and_then(Value::as_str)).map(str::to_owned).collect())
+            .unwrap_or_default()
+    };
+    let mut targets = list("search_query", "q");
+    targets.extend(list("open", "ref_id"));
+    (!targets.is_empty()).then(|| targets.join(", "))
+}
+
+/// The patch body of a Codex `apply_patch` call, given as a string or under a common key.
+fn patch_text(input: Option<&Value>) -> Option<String> {
+    let input = input?;
+    let text = match input {
+        Value::String(s) => s.clone(),
+        _ => ["input", "patch", "command"].iter().find_map(|k| input.get(*k).and_then(string_or_words))?,
+    };
+    text.contains("*** Begin Patch").then_some(text)
+}
+
+fn patch_files(patch: &str, cwd: Option<&str>) -> Vec<String> {
+    patch
+        .lines()
+        .filter_map(|line| {
+            ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
+        })
+        .map(|path| relative(path.trim(), cwd))
+        .collect()
+}
+
+fn patch_diff(patch: &str) -> Vec<DiffLine> {
+    patch
+        .lines()
+        .filter(|line| !line.starts_with("***") && !line.starts_with("@@"))
+        .filter_map(|line| {
+            let mut chars = line.chars();
+            let sign = chars.next()?;
+            matches!(sign, '+' | '-' | ' ').then(|| DiffLine { sign, text: clip(chars.as_str()) })
+        })
+        .collect()
 }
 
 fn questions(input: &Value) -> Option<Vec<Question>> {
@@ -331,6 +399,7 @@ mod tests {
             ("Grep", json!({"pattern": "fn main"}), "Search", Some("fn main")),
             ("mcp__claude-in-chrome__navigate", json!({}), "claude-in-chrome · navigate", None),
             ("Mystery", json!({"path": "/repo/x"}), "Mystery", Some("x")),
+            ("webrun", json!({"search_query": [{"q": "rust"}], "open": [{"ref_id": "https://a.example"}]}), "Web", Some("rust, https://a.example")),
         ];
         for (tool, input, name, arg) in cases {
             assert_eq!(tool_title(tool, Some(&input), cwd), (name.to_owned(), arg.map(str::to_owned)), "{tool}");
@@ -345,6 +414,19 @@ mod tests {
 
         let (meta, body) = tool_result("Bash", None, Some(&json!({"stdout": "", "stderr": "", "interrupted": true})));
         assert_eq!((meta.as_deref(), body), (Some("interrupted"), None));
+
+        for codex in [json!("one\ntwo"), json!({"output": "one\ntwo", "exit_code": 0})] {
+            let (meta, body) = tool_result("exec", None, Some(&codex));
+            assert_eq!((meta.as_deref(), body), (Some("2 lines"), Some(Body::Output("one\ntwo".into()))), "{codex}");
+        }
+        let (meta, _) = tool_result("exec", None, Some(&json!({"output": "boom", "exit_code": 2})));
+        assert_eq!(meta.as_deref(), Some("exit 2"));
+
+        let patch = json!({"input": "*** Begin Patch\n*** Update File: /repo/a.rs\n@@\n keep\n-old\n+new\n*** End Patch"});
+        assert_eq!(tool_title("apply_patch", Some(&patch), Some("/repo")), ("Update".to_owned(), Some("a.rs".to_owned())));
+        let (meta, body) = tool_result("apply_patch", Some(&patch), Some(&json!("Success")));
+        assert_eq!(meta.as_deref(), Some("+1 −1"));
+        assert!(matches!(body, Some(Body::Diff(lines)) if lines.len() == 3));
 
         let patch = json!({"structuredPatch": [{"lines": [" keep", "-old", "+new", "+more"]}]});
         let (meta, body) = tool_result("Edit", None, Some(&patch));

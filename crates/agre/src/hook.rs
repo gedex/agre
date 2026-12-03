@@ -2,7 +2,7 @@
 //! agent falls back to its normal terminal flow.
 
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::ExitCode;
@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 use crate::probe::Probe;
 
 pub fn run(tool: Tool) -> ExitCode {
+    if std::io::stdin().is_terminal() {
+        eprintln!("agre hook is run by the agent's hooks and reads one event as JSON on stdin; there is nothing to do by hand.");
+        return ExitCode::SUCCESS;
+    }
     std::panic::set_hook(Box::new(|_| {}));
     match std::panic::catch_unwind(move || handle(tool)) {
         Ok(Ok(Some(output))) => println!("{output}"),
@@ -26,9 +30,12 @@ pub fn run(tool: Tool) -> ExitCode {
 }
 
 fn handle(tool: Tool) -> anyhow::Result<Option<Value>> {
-    let mut input = String::new();
-    std::io::stdin().read_to_string(&mut input)?;
-    let event = HookEvent::from_payload(tool, serde_json::from_str(&input)?);
+    // One JSON value, without waiting for EOF in case the agent keeps stdin open.
+    let payload: Value = serde_json::Deserializer::from_reader(std::io::stdin().lock())
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("empty hook payload"))??;
+    let event = HookEvent::from_payload(tool, payload);
     let line = serde_json::to_value(&event)?;
     append_line(&paths::events_log(), &line)?;
     send_to_daemon(&line);

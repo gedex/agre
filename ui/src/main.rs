@@ -6,8 +6,9 @@ mod markdown;
 use std::cmp::Reverse;
 
 use agre_core::feed::{DiffLine, Question, Todo, format_duration};
-use agre_core::{Body, FeedItem, FeedKind, ItemStatus, ServerMessage, Session, SessionState};
+use agre_core::{Body, FeedItem, FeedKind, ItemStatus, ServerMessage, Session, SessionState, Tool};
 use futures::StreamExt;
+use futures::future::Either;
 use gloo_net::websocket::{Message, futures::WebSocket};
 use gloo_timers::callback::Interval;
 use gloo_timers::future::TimeoutFuture;
@@ -17,6 +18,8 @@ use leptos::task::spawn_local;
 use markdown::Markdown;
 
 const RECONNECT_MS: u32 = 1500;
+/// The server sends a heartbeat every 15 s; silence this long means the connection is dead.
+const SILENCE_MS: u32 = 40_000;
 const DETAIL_CHARS: usize = 140;
 /// Follow new feed items only when the reader is already this close to the bottom.
 const FOLLOW_PX: i32 = 120;
@@ -91,12 +94,12 @@ fn App() -> impl IntoView {
             <section class="feed" aria-label="Activity" node_ref=feed_ref>
                 {move || ui.selected.get().map(|key| {
                     let title = ui.sessions.with(|list| {
-                        list.iter().find(|s| s.key() == key).map(|s| format!("{} · {}", s.project(), s.tool))
+                        list.iter().find(|s| s.key() == key).map(|s| (s.project().to_owned(), s.tool))
                     });
                     view! {
                         <div class="feed-head">
                             <button class="back" on:click=move |_| ui.selected.set(None)>"Back"</button>
-                            <h2>{title.unwrap_or_default()}</h2>
+                            {title.map(|(project, tool)| view! { <h2>{tool_icon(tool)}<span>{project}</span></h2> })}
                         </div>
                         <ol class="items">
                             <For
@@ -126,7 +129,7 @@ fn session_row(ui: Ui, session: Session) -> impl IntoView {
             >
                 <span class=format!("dot {}", state_class(session.state)) role="img" title=session.state.label() aria-label=session.state.label()></span>
                 <span class="project">{session.project().to_owned()}</span>
-                <span class="tool">{session.tool.as_str()}</span>
+                {tool_icon(session.tool)}
                 <span class="detail">{detail(&session)}</span>
             </button>
         </li>
@@ -264,11 +267,22 @@ fn status_note(kind: FeedKind, status: ItemStatus) -> Option<&'static str> {
     }
 }
 
+/// The glyph each CLI uses for itself: Claude Code's ✻ and Codex's >_.
+fn tool_icon(tool: Tool) -> impl IntoView {
+    let (glyph, label, class) = match tool {
+        Tool::Claude => ("✻", "Claude Code", "tool-icon claude"),
+        Tool::Codex => (">_", "Codex", "tool-icon codex"),
+    };
+    view! { <span class=class role="img" title=label aria-label=label>{glyph}</span> }
+}
+
 async fn listen(ui: Ui) {
     loop {
         if let Ok(socket) = WebSocket::open(&ws_url()) {
             let (_sink, mut stream) = socket.split();
-            while let Some(Ok(Message::Text(text))) = stream.next().await {
+            loop {
+                let next = futures::future::select(stream.next(), TimeoutFuture::new(SILENCE_MS));
+                let Either::Left((Some(Ok(Message::Text(text))), _)) = next.await else { break };
                 ui.connected.set(true);
                 if let Ok(message) = serde_json::from_str::<ServerMessage>(&text) {
                     apply(ui, message);
@@ -282,7 +296,20 @@ async fn listen(ui: Ui) {
 
 fn apply(ui: Ui, message: ServerMessage) {
     match message {
-        ServerMessage::Snapshot { sessions } => ui.sessions.set(sessions),
+        ServerMessage::Snapshot { sessions } => {
+            ui.sessions.set(sessions);
+            // A snapshot follows every (re)connect: refill the open feed in case updates were missed.
+            if let Some(key) = ui.selected.get_untracked() {
+                spawn_local(async move {
+                    if let Some(items) = fetch_feed(&key).await
+                        && ui.selected.get_untracked().as_deref() == Some(key.as_str())
+                    {
+                        ui.feed.set(items);
+                    }
+                });
+            }
+        }
+        ServerMessage::Heartbeat => {}
         ServerMessage::Session { session } => {
             let key = session.key();
             let was_waiting = ui.sessions.with_untracked(|list| {

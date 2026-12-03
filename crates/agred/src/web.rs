@@ -19,6 +19,8 @@ use crate::AppState;
 
 const SESSION_LIMIT: usize = 200;
 const FEED_LIMIT: usize = 300;
+/// Clients reconnect after hearing nothing for a few of these.
+const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(RustEmbed)]
 #[folder = "../../ui/dist"]
@@ -83,6 +85,8 @@ async fn stream_updates(socket: WebSocket, state: Arc<AppState>) {
         state.store.sessions(SESSION_LIMIT).ok().map(|sessions| ServerMessage::Snapshot { sessions })
     };
     let mut pending = snapshot(&state);
+    let mut heartbeat = tokio::time::interval(HEARTBEAT);
+    heartbeat.reset();
     loop {
         if let Some(message) = pending.take() {
             let Ok(text) = serde_json::to_string(&message) else { continue };
@@ -91,6 +95,7 @@ async fn stream_updates(socket: WebSocket, state: Arc<AppState>) {
             }
         }
         tokio::select! {
+            _ = heartbeat.tick() => pending = Some(ServerMessage::Heartbeat),
             update = updates.recv() => match update {
                 Ok(message) => pending = Some(message),
                 Err(RecvError::Lagged(_)) => pending = snapshot(&state),

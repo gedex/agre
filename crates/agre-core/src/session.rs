@@ -132,6 +132,8 @@ pub enum ServerMessage {
     Session { session: Session },
     /// A new or updated feed item; clients upsert by `item.id`.
     Feed { key: String, item: FeedItem },
+    /// Sent when idle so clients can tell a quiet connection from a dead one.
+    Heartbeat,
 }
 
 #[cfg(test)]
