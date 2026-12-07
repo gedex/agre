@@ -1,6 +1,11 @@
 # agre
 
-Monitor, approve and answer coding-agent sessions (Claude Code, Codex) from any of your devices. One host runs the agents and `agred`. Phones and other computers connect over Tailscale and only watch or respond.
+Monitor, approve and answer coding-agent sessions (Claude Code, Codex) from any of your devices. One host runs the agents and `agred` (agre's daemon). Phones and other computers connect over Tailscale and only watch or respond.
+
+<p>
+  <img src="docs/img/desktop.png" alt="agre on a computer: the session list, with todo-api's Bash command waiting for permission and Allow, Always allow and Deny buttons" width="640">
+  <img src="docs/img/phone.png" alt="The same permission request answered from a phone" width="200">
+</p>
 
 Status: watch sessions, answer permission requests and questions from a paired phone, and send prompts or stop a turn in sessions started with `agre run`. See [docs/plan.md](docs/plan.md).
 
