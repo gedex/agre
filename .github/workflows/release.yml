@@ -349,3 +349,12 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+
+  custom-app:
+    needs:
+      - plan
+      - announce
+    uses: ./.github/workflows/app.yml
+    with:
+      plan: ${{ needs.plan.outputs.val }}
+    secrets: inherit

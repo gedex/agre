@@ -1,0 +1,29 @@
+[package]
+name = "agre-app"
+description = "agre's macOS menu bar app: runs agred, shows session status and sends notifications."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Shipped as agre.app (see scripts/bundle-app.sh), not in the CLI archives.
+[package.metadata.dist]
+dist = false
+
+[dependencies]
+agre-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+objc2-service-management = "0.3"
+objc2-user-notifications = "0.3"
+tao = "0.38"
+tray-icon = "0.28"
+wry = "0.58"

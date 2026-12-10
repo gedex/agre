@@ -8,6 +8,8 @@ ci = "github"
 installers = ["shell", "homebrew"]
 tap = "gedex/homebrew-tap"
 publish-jobs = ["homebrew"]
+# Builds agre.app after the release is published; see .github/workflows/app.yml.
+post-announce-jobs = ["./app"]
 formula = "agre"
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 install-path = "CARGO_HOME"

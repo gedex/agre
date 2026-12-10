@@ -265,8 +265,18 @@ button:disabled { opacity: 0.55; cursor: default; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 button.danger { color: var(--danger); border-color: currentColor; }
 button.toggle[aria-pressed="true"], button.plain[aria-pressed="true"] { border-color: var(--waiting); color: var(--waiting); font-weight: 600; }
-button.toggle::before { content: "○ "; }
-button.toggle[aria-pressed="true"]::before { content: "● "; }
+/* A small switch: knob left and grey when off, right and lit when on. */
+button.toggle { display: inline-flex; align-items: center; gap: 0.45rem; }
+button.toggle::before {
+  content: "";
+  width: 1.6rem;
+  height: 0.9rem;
+  border-radius: 0.45rem;
+  background: radial-gradient(circle at 0.45rem 50%, #fff 0.3rem, transparent calc(0.3rem + 1px)) var(--border);
+}
+button.toggle[aria-pressed="true"]::before {
+  background: radial-gradient(circle at 1.15rem 50%, #fff 0.3rem, transparent calc(0.3rem + 1px)) var(--waiting);
+}
 
 /* Needs you */
 .needs-you { border-block-end: 1px solid var(--border); background: var(--surface); }

@@ -19,6 +19,16 @@ brew install gedex/tap/agre
 
 Without Homebrew: `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/gedex/agre/releases/latest/download/agre-installer.sh | sh`. Both install `agre` and `agred`.
 
+### Menu bar app (optional)
+
+`agre.app` sits in the menu bar, starts agred for you, opens your sessions in their own window (the same UI as in the browser, without the browser), and holds Away and Devices in its menu. Its icon is a speech bubble: crossed out while agred is stopped, empty when quiet, with dots while agents work, and filled with "!" and a count when sessions wait for you. It notifies you when a session needs you or finishes. Its Settings turn on launch at login and notifications. It carries its own `agred` and `agre`.
+
+<p>
+  <img src="docs/img/menubar.png" alt="agre's menu bar menu: agred is running, 1 needs you, 1 working, View sessions, Away checked, and the Devices submenu with a paired iPhone and Pair a device" width="375">
+</p>
+
+Download `agre-app.zip` from the [latest release](https://github.com/gedex/agre/releases/latest), unzip it and move `agre.app` to Applications. The app is not notarized yet, so macOS blocks the first open: right-click it and choose Open, or run `xattr -d com.apple.quarantine /Applications/agre.app` once.
+
 ## Build from source
 
 Needs Rust with the `wasm32-unknown-unknown` target and [trunk](https://trunkrs.dev).
@@ -53,8 +63,8 @@ The first install keeps a backup of the original file next to it as `*.agre-back
 
 1. Once: `tailscale serve --bg 7878`. This serves agred at `https://<this-computer>.<tailnet>.ts.net`, reachable only on your tailnet. If something else on this computer already listens on port 443 (a local Docker proxy, for example), your phone reaches that instead and warns that the connection is not private: use `tailscale serve --bg --https=8443 7878` and the `:8443` address. agred picks up the port from Tailscale.
 
-2. In agre on this computer, choose **Devices**, then **Pair a device**, and scan the QR code with the phone. The code works once and expires after 2 minutes.
-3. Turn on **Away** when you leave. Permission requests and Claude Code's questions then wait in agre (up to `--hold-secs`, 540 by default) and show under **Needs you** on every device. Turning Away off hands anything still waiting back to the terminal. Finished turns are not held: a reply sent through a hook reaches Claude as hook output, not from you, so it cannot approve anything.
+2. In agre on this computer, choose **Devices**, then **Pair a device** (in the menu bar app: **Devices > Pair a device…**), and scan the QR code with the phone. The code works once and expires after 2 minutes.
+3. Turn on **Away** when you leave (in the menu bar app it's in the menu). Permission requests and Claude Code's questions then wait in agre (up to `--hold-secs`, 540 by default) and show under **Needs you** on every device. Turning Away off hands anything still waiting back to the terminal. Finished turns are not held: a reply sent through a hook reaches Claude as hook output, not from you, so it cannot approve anything.
 
 With Away off, agre only watches: the agents behave exactly as without it. Only this computer can pair or revoke devices.
 

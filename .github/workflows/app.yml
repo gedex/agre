@@ -1,0 +1,39 @@
+# Builds agre.app (universal, signed ad hoc) and attaches it to the release dist just published.
+# Called by release.yml as a post-announce job; see dist-workspace.toml.
+name: App
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  app:
+    runs-on: macos-15
+    env:
+      TAG: ${{ fromJson(inputs.plan).announcement_tag }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+      - run: rustup target add wasm32-unknown-unknown aarch64-apple-darwin x86_64-apple-darwin
+      - run: cd ui && trunk build --release
+      - run: cargo build --release --locked -p agre -p agre-app --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Make universal binaries
+        run: |
+          mkdir -p target/universal
+          for bin in agre agred agre-app; do
+            lipo -create -output "target/universal/$bin" "target/aarch64-apple-darwin/release/$bin" "target/x86_64-apple-darwin/release/$bin"
+          done
+      - name: Bundle and upload
+        run: |
+          scripts/bundle-app.sh target/universal target/universal "${TAG#v}"
+          (cd target/universal && ditto -c -k --keepParent agre.app agre-app.zip)
+          gh release upload "$TAG" target/universal/agre-app.zip --clobber
